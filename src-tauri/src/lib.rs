@@ -1680,18 +1680,31 @@ fn capture_storage_root_signature(root: &Path) -> Vec<StorageRootMtime> {
 // (e.g. an explicit "Reload from cache" affordance).
 
 fn file_kind(path: &Path, metadata: &fs::Metadata) -> FileKind {
-    // Prefer the followed/metadata directory bit first. On Windows, directory
-    // junctions and symlink-to-dir reparse points report `is_symlink() == true`
-    // while still being folders in Explorer — classifying them as Symlink made
+    // Prefer the directory bit first. On Windows, directory junctions and
+    // symlink-to-dir reparse points often report `is_symlink() == true` while
+    // still being folders in Explorer — classifying them as Symlink made
     // Pathfinder show "0 B" and ShellExecute instead of navigating.
     if metadata.is_dir() {
-        FileKind::Directory
-    } else if fs::symlink_metadata(path)
+        return FileKind::Directory;
+    }
+    // Unfollowed symlink metadata: still a folder if the target is a directory
+    // (or the symlink itself is marked as a directory reparse point).
+    if metadata.file_type().is_symlink() {
+        if fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+            return FileKind::Directory;
+        }
+        return FileKind::Symlink;
+    }
+    if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        FileKind::Symlink
-    } else if metadata.is_file() {
+        if fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+            return FileKind::Directory;
+        }
+        return FileKind::Symlink;
+    }
+    if metadata.is_file() {
         FileKind::File
     } else {
         FileKind::Other
@@ -3541,27 +3554,84 @@ fn matches_query(path: &Path, metadata: &fs::Metadata, parsed: &ParsedQuery) -> 
     true
 }
 
-fn list_directory_uncached(dir: &Path) -> Result<Vec<FileEntry>, String> {
-    if !dir.exists() {
-        return Err(format!("Path does not exist: {}", dir.display()));
-    }
-    if !dir.is_dir() {
-        return Err(format!("Not a directory: {}", dir.display()));
-    }
 
-    // Collect DirEntry instead of PathBuf so we can call entry.metadata() which on Windows
-    // reads from the cached WIN32_FIND_DATA returned by FindFirstFileEx - zero extra syscalls.
-    let dir_entries: Vec<fs::DirEntry> = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
+/// Build a FileEntry from a DirEntry without silently dropping junctions /
+/// offline cloud folders when followed `metadata()` fails (common under
+/// `C:\Users\…` profile redirects and OneDrive). Falls back to
+/// `symlink_metadata`, then a `file_type()` stub so the name still appears
+/// like Explorer even when both metadata probes fail.
+fn file_entry_from_dir_entry(entry: &fs::DirEntry) -> Option<FileEntry> {
+    let path = entry.path();
+    if let Ok(meta) = entry
+        .metadata()
+        .or_else(|_| fs::symlink_metadata(&path))
+    {
+        return Some(path_to_entry(&path, &meta));
+    }
+    // Last resort: Windows FindFirstFile caches directory/reparse bits on the
+    // DirEntry even when a full metadata round-trip fails (offline OneDrive
+    // placeholders, ACL-odd profile redirects). Surface a stub entry so
+    // C:\Users\<profile> does not look empty.
+    let ft = entry.file_type().ok()?;
+    let name = known_folder_ui_name(&path).unwrap_or_else(|| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string()
+    });
+    let name_lower = name.to_lowercase();
+    let kind = if ft.is_dir() {
+        FileKind::Directory
+    } else if ft.is_symlink() {
+        if path.is_dir() {
+            FileKind::Directory
+        } else {
+            FileKind::Symlink
+        }
+    } else if ft.is_file() {
+        FileKind::File
+    } else {
+        FileKind::Other
+    };
+    let extension = if matches!(kind, FileKind::File) {
+        path.extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+    } else {
+        None
+    };
+    Some(FileEntry {
+        path: path.to_string_lossy().to_string(),
+        name_lower,
+        name,
+        kind,
+        size: 0,
+        modified: 0,
+        extension,
+    })
+}
+
+fn list_directory_uncached(dir: &Path) -> Result<Vec<FileEntry>, String> {
+    // Prefer read_dir over exists()/is_dir(). Profile junctions and offline
+    // cloud folders can fail followed metadata while still listing fine.
+    let dir_entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(e) => {
+            if fs::symlink_metadata(dir)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                return Err(format!("Not a directory: {}", dir.display()));
+            }
+            if !dir.exists() && fs::symlink_metadata(dir).is_err() {
+                return Err(format!("Path does not exist: {}", dir.display()));
+            }
+            return Err(e.to_string());
+        }
+    };
 
     let mut entries: Vec<FileEntry> = dir_entries
         .par_iter()
-        .filter_map(|entry| {
-            let path = entry.path();
-            entry.metadata().ok().map(|m| path_to_entry(&path, &m))
-        })
+        .filter_map(file_entry_from_dir_entry)
         .collect();
 
     sort_entries(&mut entries);
@@ -3569,24 +3639,23 @@ fn list_directory_uncached(dir: &Path) -> Result<Vec<FileEntry>, String> {
 }
 
 fn list_directory_chunk(dir: &Path, max_entries: usize) -> Result<DirectoryPage, String> {
-    // Drive roots that are BitLocker-locked often fail exists()/is_dir() with
-    // misleading "not found" results. Prefer read_dir so we surface the real
-    // OS error and can trigger the unlock prompt.
+    // Prefer read_dir over exists()/is_dir(). Drive roots that are
+    // BitLocker-locked, and profile junctions / offline cloud folders under
+    // C:\Users, often fail followed metadata while listing still works.
     let drive_root = is_filesystem_root(dir);
-    if !drive_root {
-        if !dir.exists() {
-            return Err(format!("Path does not exist: {}", dir.display()));
-        }
-        if !dir.is_dir() {
-            return Err(format!("Not a directory: {}", dir.display()));
-        }
-    }
 
     let mut dir_entries: Vec<fs::DirEntry> = Vec::new();
     let mut skipped_entries = 0u32;
     let read = fs::read_dir(dir).map_err(|e| {
         if drive_root {
             format_volume_open_error(dir, &e)
+        } else if fs::symlink_metadata(dir)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            format!("Not a directory: {}", dir.display())
+        } else if !dir.exists() && fs::symlink_metadata(dir).is_err() {
+            format!("Path does not exist: {}", dir.display())
         } else {
             e.to_string()
         }
@@ -3607,17 +3676,18 @@ fn list_directory_chunk(dir: &Path, max_entries: usize) -> Result<DirectoryPage,
     let to_process = dir_entries;
     let entries: Vec<FileEntry> = to_process
         .par_iter()
-        .filter_map(|entry| {
-            let path = entry.path();
-            entry.metadata().ok().map(|m| path_to_entry(&path, &m))
-        })
+        .filter_map(file_entry_from_dir_entry)
         .collect();
+    // Entries whose followed + symlink metadata both failed (still rare) —
+    // surface them via skipped_entries so an empty Users/profile view explains
+    // itself instead of looking blank.
+    let meta_skips = (to_process.len().saturating_sub(entries.len())) as u32;
     let mut entries = entries;
     sort_entries(&mut entries);
     Ok(DirectoryPage {
         entries,
         partial,
-        skipped_entries,
+        skipped_entries: skipped_entries.saturating_add(meta_skips),
     })
 }
 
@@ -18872,6 +18942,11 @@ impl NativeController {
         if !self.enrich_visible_pending {
             return;
         }
+        // Hold enrichment across the double-click window so icon/thumb patches
+        // cannot race a Documents folder open (GitHub under a date group).
+        if self.pointer_click_recent() {
+            return;
+        }
         self.enrich_visible_pending = false;
         // Probe icons / queue disk thumbs, then patch fields in place. A full
         // update_file_models here rebuilt every FileRow (clearing then
@@ -20598,6 +20673,13 @@ impl NativeController {
                 "Showing the first {} items while the full folder loads.",
                 self.files.len()
             )
+        } else if self.files.is_empty() && skipped_entries > 0 {
+            format!(
+                "Nothing could be listed here ({skipped_entries} item{} blocked). Try Show Hidden or check folder permissions.",
+                if skipped_entries == 1 { "" } else { "s" }
+            )
+        } else if self.files.is_empty() {
+            "This folder is empty.".to_string()
         } else {
             String::new()
         }));
@@ -21966,10 +22048,17 @@ impl NativeController {
     }
 
     fn select(&mut self, ui: &MainWindow, index: i32) {
-        self.select_with_modifiers(ui, index, false, false);
+        self.select_with_modifiers(ui, index, false, false, false);
     }
 
-    fn select_with_modifiers(&mut self, ui: &MainWindow, index: i32, ctrl: bool, shift: bool) {
+    fn select_with_modifiers(
+        &mut self,
+        ui: &MainWindow,
+        index: i32,
+        ctrl: bool,
+        shift: bool,
+        scroll_into_view: bool,
+    ) {
         if ui.get_rename_index() >= 0 && index >= 0 && index != ui.get_rename_index() {
             self.cancel_inline_rename(ui);
         }
@@ -22023,7 +22112,12 @@ impl NativeController {
             ui.set_selected_name(ss(""));
         }
         self.update_selection_in_model(ui, &changed);
-        self.ensure_primary_selection_visible(ui, index);
+        // Mouse clicks must not scroll — that recycled date-grouped FileRows
+        // under Documents (GitHub folder) between click 1 and click 2.
+        // Keyboard arrow nav passes scroll_into_view=true.
+        if scroll_into_view {
+            self.ensure_primary_selection_visible(ui, index);
+        }
         // Preview update is debounced at the callback level
     }
 
@@ -22153,7 +22247,11 @@ impl NativeController {
             self.navigate(ui, entry.path, true);
             return;
         }
-        if entry.kind == FileKind::Directory {
+        // Junctions / OneDrive profile redirects may arrive as Symlink even
+        // when Explorer treats them as folders — always navigate real dirs.
+        if entry.kind == FileKind::Directory
+            || (entry.kind == FileKind::Symlink && Path::new(&entry.path).is_dir())
+        {
             self.navigate(ui, entry.path, true);
         } else if is_archive_ext(entry.extension.as_deref().unwrap_or("")) {
             self.open_archive_view(ui, entry.path, String::new(), true);
@@ -22223,7 +22321,9 @@ impl NativeController {
                 }
                 continue;
             }
-            if entry.kind == FileKind::Directory {
+            if entry.kind == FileKind::Directory
+                || (entry.kind == FileKind::Symlink && Path::new(&entry.path).is_dir())
+            {
                 if opened_dirs == 0 {
                     if self.active_pane == ActivePane::Secondary {
                         self.secondary_navigate(ui, entry.path);
@@ -24050,7 +24150,9 @@ impl NativeController {
                 self.secondary_navigate(ui, entry.path);
                 return;
             }
-            if entry.kind == FileKind::Directory {
+            if entry.kind == FileKind::Directory
+                || (entry.kind == FileKind::Symlink && Path::new(&entry.path).is_dir())
+            {
                 self.secondary_navigate(ui, entry.path);
             } else if let Some((archive_path, member)) = parse_archive_virtual_path(&entry.path) {
                 // Never ShellExecute archive:// virtual paths — that produced
@@ -30557,7 +30659,7 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
     let weak = ui.as_weak();
     let c = controller.clone();
     let pd = preview_debounce.clone();
-    ui.on_file_selected(move |index, ctrl, shift| {
+    ui.on_file_selected(move |index, ctrl, shift, scroll_into_view| {
         if let Some(ui) = weak.upgrade() {
             let mut ctrl_mut = c.borrow_mut();
             if is_activation_double_click(
@@ -30577,22 +30679,32 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
                 && ctrl_mut.selected_index == index
                 && ctrl_mut.selected_set.len() == 1
                 && ctrl_mut.selected_set.contains(&(index as usize));
-            ctrl_mut.select_with_modifiers(&ui, index, ctrl, shift);
+            ctrl_mut.select_with_modifiers(&ui, index, ctrl, shift, scroll_into_view);
             ctrl_mut.sync_active_pane(&ui);
             drop(ctrl_mut);
             if same_file {
                 return;
             }
         }
-        // Debounce preview update by 150ms so fast arrow-key navigation
-        // doesn't trigger an expensive read for each skipped file.
+        // Keyboard: short debounce. Mouse: wait out the OS double-click
+        // window so preview chrome cannot resize the file list and recycle
+        // FileRows under Documents date groups (GitHub folder open).
+        let preview_delay = if scroll_into_view {
+            Duration::from_millis(150)
+        } else {
+            double_click_interval() + Duration::from_millis(50)
+        };
         let weak2 = weak.clone();
         let c2 = c.clone();
         pd.start(
             slint::TimerMode::SingleShot,
-            Duration::from_millis(150),
+            preview_delay,
             move || {
                 if let Some(ui) = weak2.upgrade() {
+                    // Skip if a double-click open already navigated away.
+                    if c2.borrow().pointer_click_recent() {
+                        return;
+                    }
                     c2.borrow().update_preview(&ui);
                 }
             },
@@ -31369,7 +31481,7 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
     let weak = ui.as_weak();
     let c = controller.clone();
     let pd = preview_debounce.clone();
-    ui.on_secondary_file_selected(move |index, ctrl, shift| {
+    ui.on_secondary_file_selected(move |index, ctrl, shift, scroll_into_view| {
         if let Some(ui) = weak.upgrade() {
             let mut ctrl_mut = c.borrow_mut();
             if is_activation_double_click(
@@ -31396,13 +31508,21 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
                 return;
             }
         }
+        let preview_delay = if scroll_into_view {
+            Duration::from_millis(150)
+        } else {
+            double_click_interval() + Duration::from_millis(50)
+        };
         let weak2 = weak.clone();
         let c2 = c.clone();
         pd.start(
             slint::TimerMode::SingleShot,
-            Duration::from_millis(150),
+            preview_delay,
             move || {
                 if let Some(ui) = weak2.upgrade() {
+                    if c2.borrow().pointer_click_recent() {
+                        return;
+                    }
                     c2.borrow().update_preview(&ui);
                 }
             },
@@ -32805,6 +32925,12 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
                                             ui.set_empty_state(ss(format!(
                                                 "Showing the first {} items while the full folder loads.",
                                                 ctrl.files.len()
+                                            )));
+                                        } else if ctrl.files.is_empty() && result.skipped_entries > 0 {
+                                            ui.set_empty_state(ss(format!(
+                                                "Nothing could be listed here ({} item{} blocked). Try Show Hidden or check folder permissions.",
+                                                result.skipped_entries,
+                                                if result.skipped_entries == 1 { "" } else { "s" }
                                             )));
                                         } else if ctrl.files.is_empty() {
                                             ui.set_empty_state(ss("This folder is empty."));

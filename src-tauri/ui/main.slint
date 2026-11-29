@@ -1897,7 +1897,7 @@ component FileRow inherits Rectangle {
         // still feel immediate. Prevents click jitter from moving icons.
         // Selected folders wait past the OS double-click window so Documents
         // → GitHub open isn't stolen by DoDragDrop between click 1 and 2.
-        interval: (root.item.is_dir && root.item.is_selected) ? 550ms : 300ms;
+        interval: (root.item.is_dir && root.item.is_selected) ? 650ms : 300ms;
         running: touch.pressed;
         triggered => {
             if (touch.pressed && !root.suppress_drag_arm) {
@@ -4064,7 +4064,7 @@ export component MainWindow inherits Window {
     callback crumb_navigate(int);
     callback rename_file(int, string);
     callback side_activated(int);
-    callback file_selected(int, bool, bool);
+    callback file_selected(int, bool, bool, bool);
     callback file_opened(int);
     callback file_context(int);
     callback tab_activated(int);
@@ -4153,7 +4153,7 @@ export component MainWindow inherits Window {
     callback rename_tag_prompt(string);
     callback secondary_navigate(string);
     callback secondary_file_opened(int);
-    callback secondary_file_selected(int, bool, bool);
+    callback secondary_file_selected(int, bool, bool, bool);
     callback secondary_file_context(int);
     callback secondary_rename_file(int, string);
     callback secondary_go_up();
@@ -5903,7 +5903,7 @@ export component MainWindow inherits Window {
                                 col_type: root.list_col_type;
                                 rename_index: root.active_pane == "primary" ? root.rename_index : -1;
                                 drag_target_path: root.drag_target_path;
-                                selected(i, ctrl, shift) => { root.file_selected(i, ctrl, shift); }
+                                selected(i, ctrl, shift) => { root.file_selected(i, ctrl, shift, false); }
                                 opened(i) => { root.file_opened(i); }
                                 context(i, cx, cy) => {
                                     root.context_x = cx.clamp(0px, root.width - 240px);
@@ -6199,7 +6199,7 @@ export component MainWindow inherits Window {
                         col_type: root.list_col_type;
                         rename_index: root.active_pane == "primary" ? root.rename_index : -1;
                         drag_target_path: root.drag_target_path;
-                        selected(i, ctrl, shift) => { root.file_selected(i, ctrl, shift); }
+                        selected(i, ctrl, shift) => { root.file_selected(i, ctrl, shift, false); }
                         opened(i) => { root.file_opened(i); }
                         context(i, cx, cy) => {
                             root.context_x = cx.clamp(0px, root.width - 240px);
@@ -6702,7 +6702,7 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         clicked => {
                             // Activate the secondary pane on click anywhere in its area.
-                            root.secondary_file_selected(-1, false, false);
+                            root.secondary_file_selected(-1, false, false, false);
                         }
                         pointer-event(event) => {
                             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
@@ -6749,7 +6749,7 @@ export component MainWindow inherits Window {
                                 col_type: root.list_col_type;
                                 rename_index: root.active_pane == "secondary" ? root.rename_index : -1;
                                 drag_target_path: root.drag_target_path;
-                                selected(i, ctrl, shift) => { root.secondary_file_selected(i, ctrl, shift); }
+                                selected(i, ctrl, shift) => { root.secondary_file_selected(i, ctrl, shift, false); }
                                 opened(i) => { root.secondary_file_opened(i); }
                                 context(i, cx, cy) => {
                                     root.context_x = cx.clamp(0px, root.width - 240px);
@@ -6798,7 +6798,7 @@ export component MainWindow inherits Window {
                         col_type: root.list_col_type;
                         rename_index: root.active_pane == "secondary" ? root.rename_index : -1;
                         drag_target_path: root.drag_target_path;
-                        selected(i, ctrl, shift) => { root.secondary_file_selected(i, ctrl, shift); }
+                        selected(i, ctrl, shift) => { root.secondary_file_selected(i, ctrl, shift, false); }
                         opened(i) => { root.secondary_file_opened(i); }
                         context(i, cx, cy) => {
                             root.context_x = cx.clamp(0px, root.width - 240px);
@@ -6881,7 +6881,7 @@ export component MainWindow inherits Window {
                     TouchArea {
                         width: parent.width;
                         height: parent.height;
-                        clicked => { root.secondary_file_selected(-1, false, false); }
+                        clicked => { root.secondary_file_selected(-1, false, false, false); }
                         pointer-event(event) => {
                             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
                                 root.context_on_file = false;
@@ -11384,36 +11384,36 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(UpArrow); activated => {
             if (!root.is_storage_view && !root.confirm_visible && !root.prompt_visible && !root.settings_visible && !root.welcome_visible && !root.command_visible && !root.tool_overlay_visible && !root.compare_overlay_visible && !root.image_tools_visible && !root.dupe_overlay_visible) {
                 if (root.dual_pane && root.active_pane == "secondary") {
-                    root.secondary_file_selected(max(0, max(0, root.selected_index) - (root.view_mode == "list" ? 1 : root.secondary_grid_columns)), false, false);
+                    root.secondary_file_selected(max(0, max(0, root.selected_index) - (root.view_mode == "list" ? 1 : root.secondary_grid_columns)), false, false, true);
                 } else {
-                    root.file_selected(max(0, max(0, root.selected_index) - (root.view_mode == "list" ? 1 : root.grid_columns)), false, false);
+                    root.file_selected(max(0, max(0, root.selected_index) - (root.view_mode == "list" ? 1 : root.grid_columns)), false, false, true);
                 }
             }
         } }
         KeyBinding { keys: @keys(DownArrow); activated => {
             if (!root.is_storage_view && !root.confirm_visible && !root.prompt_visible && !root.settings_visible && !root.welcome_visible && !root.command_visible && !root.tool_overlay_visible && !root.compare_overlay_visible && !root.image_tools_visible && !root.dupe_overlay_visible) {
                 if (root.dual_pane && root.active_pane == "secondary") {
-                    root.secondary_file_selected(min(root.secondary_files.length - 1, max(0, root.selected_index) + (root.view_mode == "list" ? 1 : root.secondary_grid_columns)), false, false);
+                    root.secondary_file_selected(min(root.secondary_files.length - 1, max(0, root.selected_index) + (root.view_mode == "list" ? 1 : root.secondary_grid_columns)), false, false, true);
                 } else {
-                    root.file_selected(min(root.files.length - 1, max(0, root.selected_index) + (root.view_mode == "list" ? 1 : root.grid_columns)), false, false);
+                    root.file_selected(min(root.files.length - 1, max(0, root.selected_index) + (root.view_mode == "list" ? 1 : root.grid_columns)), false, false, true);
                 }
             }
         } }
         KeyBinding { keys: @keys(LeftArrow); activated => {
             if (!root.is_storage_view && !root.confirm_visible && !root.prompt_visible && !root.settings_visible && !root.welcome_visible && !root.command_visible && !root.tool_overlay_visible && !root.compare_overlay_visible && !root.image_tools_visible && !root.dupe_overlay_visible && root.view_mode != "list") {
                 if (root.dual_pane && root.active_pane == "secondary") {
-                    root.secondary_file_selected(max(0, max(0, root.selected_index) - 1), false, false);
+                    root.secondary_file_selected(max(0, max(0, root.selected_index) - 1), false, false, true);
                 } else {
-                    root.file_selected(max(0, max(0, root.selected_index) - 1), false, false);
+                    root.file_selected(max(0, max(0, root.selected_index) - 1), false, false, true);
                 }
             }
         } }
         KeyBinding { keys: @keys(RightArrow); activated => {
             if (!root.is_storage_view && !root.confirm_visible && !root.prompt_visible && !root.settings_visible && !root.welcome_visible && !root.command_visible && !root.tool_overlay_visible && !root.compare_overlay_visible && !root.image_tools_visible && !root.dupe_overlay_visible && root.view_mode != "list") {
                 if (root.dual_pane && root.active_pane == "secondary") {
-                    root.secondary_file_selected(min(root.secondary_files.length - 1, max(0, root.selected_index) + 1), false, false);
+                    root.secondary_file_selected(min(root.secondary_files.length - 1, max(0, root.selected_index) + 1), false, false, true);
                 } else {
-                    root.file_selected(min(root.files.length - 1, max(0, root.selected_index) + 1), false, false);
+                    root.file_selected(min(root.files.length - 1, max(0, root.selected_index) + 1), false, false, true);
                 }
             }
         } }
