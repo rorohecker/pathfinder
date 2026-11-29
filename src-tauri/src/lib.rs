@@ -16929,7 +16929,7 @@ fn is_always_list_view_folder(lower: &str) -> bool {
             return true;
         }
     }
-    // Documents / Downloads (any drive, any depth-1 location).
+    // Documents / Downloads (localized basenames too — Documentos, etc.).
     let segments: Vec<&str> = trimmed
         .split(['\\', '/'])
         .filter(|s| !s.is_empty())
@@ -16937,7 +16937,10 @@ fn is_always_list_view_folder(lower: &str) -> bool {
     let Some(last) = segments.last() else {
         return false;
     };
-    matches!(*last, "documents" | "downloads")
+    matches!(
+        known_folder_key_from_basename(last),
+        Some("Documents") | Some("Downloads")
+    )
 }
 
 /// App-internal navigation targets (not filesystem paths). These often contain
@@ -19030,8 +19033,12 @@ impl NativeController {
     }
 
     fn pointer_click_recent(&self) -> bool {
+        // Grace past GetDoubleClickTime so progressive Documents loads /
+        // watcher soft-refresh cannot recycle FileRows between a slow
+        // click 1 and click 2 (GitHub under date groups).
         self.last_file_click.as_ref().is_some_and(|(_, _, at)| {
-            Instant::now().saturating_duration_since(*at) <= double_click_interval()
+            Instant::now().saturating_duration_since(*at)
+                <= double_click_interval() + Duration::from_millis(450)
         })
     }
 
@@ -19819,7 +19826,12 @@ impl NativeController {
             .flatten()
             .filter_map(|e| {
                 let path = e.path();
-                if !path.is_dir() {
+                let is_dir = e
+                    .file_type()
+                    .map(|ft| ft.is_dir())
+                    .unwrap_or(false)
+                    || path.is_dir();
+                if !is_dir {
                     return None;
                 }
                 let name = path_ui_label(&path);
@@ -19893,10 +19905,30 @@ impl NativeController {
             expanded: false,
         });
         for folder in &self.known_folders {
-            // The Home landing (home://) above already represents the user's
-            // home location, so skip the redundant "home" known-folder entry.
-            // Otherwise the sidebar shows two identical "Home" rows.
+            // home:// is the dashboard; still expose the real profile path so
+            // C:\Users\<you> is one click away (Explorer parity).
             if folder.id == "home" {
+                let label = Path::new(&folder.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| i18n::t("User folder"));
+                items.push(SideItem {
+                    label: ss(&label),
+                    path: ss(&folder.path),
+                    icon: ss("folder"),
+                    count: ss(""),
+                    color: rgba_u8(0, 0, 0, 0.0),
+                    is_header: false,
+                    active: same_path_string(&self.current_path, &folder.path),
+                    indent: 0,
+                    usage: -1.0,
+                    expandable: true,
+                    expanded: self.expanded_tree_paths.contains(&folder.path),
+                });
+                if self.expanded_tree_paths.contains(&folder.path) {
+                    self.push_tree_children(&mut items, &folder.path, 1);
+                }
                 continue;
             }
             let folder_expanded = false;
@@ -20214,10 +20246,25 @@ impl NativeController {
             expanded: false,
         });
         for folder in &self.known_folders {
-            // The Home landing (home://) above already represents the user's
-            // home location, so skip the redundant "home" known-folder entry.
-            // Otherwise the sidebar shows two identical "Home" rows.
             if folder.id == "home" {
+                let label = Path::new(&folder.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| i18n::t("User folder"));
+                items.push(SideItem {
+                    label: ss(&label),
+                    path: ss(&folder.path),
+                    icon: ss("folder"),
+                    count: ss(""),
+                    color: rgba_u8(0, 0, 0, 0.0),
+                    is_header: false,
+                    active: same_path_string(&self.current_path, &folder.path),
+                    indent: 0,
+                    usage: -1.0,
+                    expandable: false,
+                    expanded: false,
+                });
                 continue;
             }
             items.push(SideItem {
@@ -21508,14 +21555,15 @@ impl NativeController {
             let total = dir_entries.len();
             let chunk_size = 2000usize;
             let mut accumulated: Vec<FileEntry> = Vec::with_capacity(total);
+            let mut skipped_entries = 0u32;
             for chunk in dir_entries.chunks(chunk_size) {
+                let before = chunk.len();
                 let entries: Vec<FileEntry> = chunk
                     .par_iter()
-                    .filter_map(|entry| {
-                        let path = entry.path();
-                        entry.metadata().ok().map(|m| path_to_entry(&path, &m))
-                    })
+                    .filter_map(file_entry_from_dir_entry)
                     .collect();
+                skipped_entries = skipped_entries
+                    .saturating_add((before.saturating_sub(entries.len())) as u32);
                 accumulated = merge_sorted_file_entries(accumulated, entries);
                 publish_directory_pending(
                     &pending,
@@ -21525,7 +21573,7 @@ impl NativeController {
                         entries: accumulated.clone(),
                         generation,
                         partial: true,
-                        skipped_entries: 0,
+                        skipped_entries,
                         flat: false,
                         error: None,
                     },
@@ -21542,7 +21590,7 @@ impl NativeController {
                     entries: accumulated,
                     generation,
                     partial: false,
-                    skipped_entries: 0,
+                    skipped_entries,
                     flat: false,
                     error: None,
                 },
@@ -30453,6 +30501,13 @@ impl NativeController {
             }
         }
 
+        // Do not schedule a model-replacing soft refresh while a double-click
+        // may still be in flight (Documents → GitHub under date groups).
+        if self.pointer_click_recent() {
+            self.folder_changed_pending = true;
+            return;
+        }
+
         self.last_folder_auto_refresh = Some(Instant::now());
         self.folder_changed_pending = false;
         ui.set_folder_changed_banner(false);
@@ -32920,7 +32975,11 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
                                         ctrl.files_model = None;
                                         ctrl.apply_filter();
                                         ctrl.restore_selection_from_paths(&sticky);
-                                        ctrl.update_file_models(&ui);
+                                        // Quick rebuild — defer icon/thumb enrichment
+                                        // so soft refresh does not pump heavy work
+                                        // into the same frame as a possible open.
+                                        ctrl.update_file_models_quick(&ui);
+                                        ctrl.enrich_visible_pending = true;
                                         if partial {
                                             ui.set_empty_state(ss(format!(
                                                 "Showing the first {} items while the full folder loads.",
