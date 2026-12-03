@@ -19081,8 +19081,10 @@ impl NativeController {
         .abs();
         let viewport_h = if secondary {
             ui.get_secondary_grid_viewport_h()
+                .max(ui.get_secondary_grid_viewport_geom())
         } else {
             ui.get_primary_grid_viewport_h()
+                .max(ui.get_primary_grid_viewport_geom())
         }
         .max(120.0);
 
@@ -19246,12 +19248,21 @@ impl NativeController {
             ui.get_primary_list_scroll_y()
         }
         .abs();
+        // Prefer the larger of ScrollView-reported height and geometry-derived
+        // height. Switching to Details used to sync against the 400px default
+        // before changed height fired, leaving empty pane space under a short
+        // virtualized window with no clear scroll cue.
         let viewport_h = if secondary {
-            ui.get_secondary_list_viewport_h()
+            resolve_list_viewport_h(
+                ui.get_secondary_list_viewport_h(),
+                ui.get_secondary_list_viewport_geom(),
+            )
         } else {
-            ui.get_primary_list_viewport_h()
-        }
-        .max(120.0);
+            resolve_list_viewport_h(
+                ui.get_primary_list_viewport_h(),
+                ui.get_primary_list_viewport_geom(),
+            )
+        };
         let model = if secondary {
             self.secondary_files_model.clone()
         } else {
@@ -21851,8 +21862,10 @@ impl NativeController {
         let viewport_top = if is_list { pad + 32.0 } else { pad };
         let viewport_h = if is_list {
             ui.get_primary_list_viewport_h()
+                .max(ui.get_primary_list_viewport_geom())
         } else {
             ui.get_primary_grid_viewport_h()
+                .max(ui.get_primary_grid_viewport_geom())
         }
         .max(80.0);
         let viewport_bottom = viewport_top + viewport_h;
@@ -21993,7 +22006,10 @@ impl NativeController {
         let margin = 28.0_f32;
         ui.set_scroll_animating(false);
         if ui.get_view_mode().as_str() == "list" {
-            let viewport_h = ui.get_primary_list_viewport_h().max(80.0);
+            let viewport_h = ui
+                .get_primary_list_viewport_h()
+                .max(ui.get_primary_list_viewport_geom())
+                .max(80.0);
             let row_h = ui.global::<AppMetrics>().get_row_h().max(26.0);
             let header_h = 26.0_f32;
             // If the row is already inside the virtualized window (with slack),
@@ -22059,7 +22075,10 @@ impl NativeController {
             let row = i / cols;
             let item_top = row as f32 * row_stride;
             let item_bottom = item_top + item_h;
-            let viewport_h = ui.get_primary_grid_viewport_h().max(80.0);
+            let viewport_h = ui
+                .get_primary_grid_viewport_h()
+                .max(ui.get_primary_grid_viewport_geom())
+                .max(80.0);
             let rows = self.visible_files.len().div_ceil(cols).max(1) as f32;
             let content_h = (rows * row_stride).max(viewport_h);
             let min_scroll = -(content_h - viewport_h).max(0.0);
@@ -22766,6 +22785,19 @@ impl NativeController {
             tab.view = mode.to_string();
         }
         self.save_session();
+        // Seed viewport heights from geometry before the first sync so Details
+        // does not virtualize against the stale 400px default.
+        if mode == "list" {
+            ui.set_primary_list_viewport_h(ui.get_primary_list_viewport_geom().max(120.0));
+            if ui.get_dual_pane() {
+                ui.set_secondary_list_viewport_h(ui.get_secondary_list_viewport_geom().max(120.0));
+            }
+        } else {
+            ui.set_primary_grid_viewport_h(ui.get_primary_grid_viewport_geom().max(120.0));
+            if ui.get_dual_pane() {
+                ui.set_secondary_grid_viewport_h(ui.get_secondary_grid_viewport_geom().max(120.0));
+            }
+        }
         // If switching to grid/gallery, trigger thumbnail loading + window rebuild
         if mode != "list" {
             self.update_models(ui);
@@ -34736,9 +34768,22 @@ fn selection_scroll_target(
     }
 }
 
+/// Prefer geometry-derived viewport over a stale ScrollView default so Details
+/// virtualization fills the pane on the first paint after switching views.
+fn resolve_list_viewport_h(reported: f32, geometry: f32) -> f32 {
+    reported.max(geometry).max(120.0)
+}
+
 #[cfg(test)]
 mod selection_scroll_tests {
-    use super::selection_scroll_target;
+    use super::{resolve_list_viewport_h, selection_scroll_target};
+
+    #[test]
+    fn stale_default_viewport_yields_to_geometry() {
+        assert_eq!(resolve_list_viewport_h(400.0, 720.0), 720.0);
+        assert_eq!(resolve_list_viewport_h(800.0, 720.0), 800.0);
+        assert_eq!(resolve_list_viewport_h(0.0, 50.0), 120.0);
+    }
 
     #[test]
     fn fully_visible_near_bottom_edge_does_not_scroll() {

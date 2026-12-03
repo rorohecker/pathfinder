@@ -4289,6 +4289,68 @@ export component MainWindow inherits Window {
     // the scroll bar without needing per-view tweaks.
     property <length> file_area_w: root.primary_pane_w - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
     property <length> secondary_file_area_w: root.secondary_pane_w - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+    // Geometry-derived viewport heights for virtualization. ScrollView.changed
+    // height can lag the first Details paint (and set_view syncs immediately),
+    // which left the 400px default in place and empty space under a short
+    // window of rows — users had to scroll into blank pane area with no cue.
+    property <length> primary_content_pane_h: root.height - root.title_h - root.toolbar_h - root.status_h
+        - (root.folder_changed_banner ? 28px : 0px) - root.filter_bar_h;
+    out property <length> primary_list_viewport_geom: Math.max(120px, root.primary_content_pane_h - AppMetrics.pad * 2 - 32px);
+    out property <length> primary_grid_viewport_geom: Math.max(120px, root.primary_content_pane_h - AppMetrics.pad * 2);
+    property <length> secondary_content_pane_h: root.height - root.title_h - root.toolbar_h - root.status_h;
+    out property <length> secondary_list_viewport_geom: Math.max(120px, root.secondary_content_pane_h - 38px - root.secondary_filter_h - 32px - AppMetrics.pad);
+    out property <length> secondary_grid_viewport_geom: Math.max(120px, root.secondary_content_pane_h - 38px - root.secondary_filter_h - AppMetrics.pad * 2);
+    // True when Details/list content continues below the visible pane.
+    property <bool> primary_list_more_below: root.view_mode == "list"
+        && root.list_content_h > root.primary_list_viewport_h + 1px
+        && (-root.primary_list_scroll_y + root.primary_list_viewport_h) < root.list_content_h - 4px;
+    property <bool> primary_grid_more_below: root.view_mode != "list"
+        && (root.grid_rows * (root.grid_item_h + root.grid_gap)) > root.primary_grid_viewport_h + 1px
+        && (-root.primary_grid_scroll_y + root.primary_grid_viewport_h) < root.grid_rows * (root.grid_item_h + root.grid_gap) - 4px;
+    property <bool> secondary_list_more_below: root.view_mode == "list"
+        && root.secondary_list_content_h > root.secondary_list_viewport_h + 1px
+        && (-root.secondary_list_scroll_y + root.secondary_list_viewport_h) < root.secondary_list_content_h - 4px;
+    property <bool> secondary_grid_more_below: root.view_mode != "list"
+        && (root.secondary_grid_rows * (root.secondary_grid_item_h + root.secondary_grid_gap)) > root.secondary_grid_viewport_h + 1px
+        && (-root.secondary_list_scroll_y + root.secondary_grid_viewport_h)
+            < root.secondary_grid_rows * (root.secondary_grid_item_h + root.secondary_grid_gap) - 4px;
+    changed primary_list_viewport_geom => {
+        if (root.view_mode == "list") {
+            root.primary_list_viewport_h = root.primary_list_viewport_geom;
+            root.sync_grid_windows();
+        }
+    }
+    changed primary_grid_viewport_geom => {
+        if (root.view_mode != "list") {
+            root.primary_grid_viewport_h = root.primary_grid_viewport_geom;
+            root.sync_grid_windows();
+        }
+    }
+    changed secondary_list_viewport_geom => {
+        if (root.view_mode == "list" && root.dual_pane) {
+            root.secondary_list_viewport_h = root.secondary_list_viewport_geom;
+            root.sync_grid_windows();
+        }
+    }
+    changed secondary_grid_viewport_geom => {
+        if (root.view_mode != "list" && root.dual_pane) {
+            root.secondary_grid_viewport_h = root.secondary_grid_viewport_geom;
+            root.sync_grid_windows();
+        }
+    }
+    changed view_mode => {
+        if (root.view_mode == "list") {
+            root.primary_list_viewport_h = root.primary_list_viewport_geom;
+            if (root.dual_pane) {
+                root.secondary_list_viewport_h = root.secondary_list_viewport_geom;
+            }
+        } else {
+            root.primary_grid_viewport_h = root.primary_grid_viewport_geom;
+            if (root.dual_pane) {
+                root.secondary_grid_viewport_h = root.secondary_grid_viewport_geom;
+            }
+        }
+    }
     // `out` so Rust can read geometry when building the grid viewport window.
     out property <int> grid_columns: Math.max(1, Math.floor(root.file_area_w / (root.view_mode == "compact" ? 200px : AppMetrics.grid_w)));
     out property <int> secondary_grid_columns: Math.max(1, Math.floor(root.secondary_file_area_w / (root.view_mode == "compact" ? 200px : AppMetrics.grid_w)));
@@ -5861,8 +5923,8 @@ export component MainWindow inherits Window {
                 if root.view_mode == "list" && !root.is_storage_view: ListHeader {
                     x: AppMetrics.pad;
                     y: AppMetrics.pad;
-                    // Match the ListView width below (which reserves scroll_gutter
-                    // for its scroll bar) so the column headers line up with rows.
+                    // Match row width (ScrollView is full-bleed; rows stop at
+                    // scroll_gutter so the Fluent bar has its own lane).
                     width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
                     sort_by: root.sort_by;
                     sort_dir: root.sort_dir;
@@ -5875,11 +5937,12 @@ export component MainWindow inherits Window {
                 if root.view_mode == "list" && !root.is_storage_view: ScrollView {
                     x: AppMetrics.pad;
                     y: AppMetrics.pad + 32px;
-                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    // Full pane width so the 14px Fluent scrollbar sits in the
+                    // reserved gutter instead of covering Type. Rows shrink below.
+                    width: parent.width - AppMetrics.pad * 2;
                     height: parent.height - AppMetrics.pad * 2 - 32px;
                     viewport-y <=> root.primary_list_scroll_y;
-                    viewport-width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
-                    viewport-height: Math.max(parent.height - AppMetrics.pad * 2 - 32px, root.list_content_h);
+                    viewport-height: Math.max(self.height, root.list_content_h);
                     horizontal-scrollbar-policy: always-off;
                     changed height => {
                         root.primary_list_viewport_h = self.height;
@@ -5890,7 +5953,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle {
                         y: root.list_window_y;
-                        width: parent.width;
+                        width: parent.width - AppMetrics.scroll_gutter;
                         VerticalLayout {
                             width: parent.width;
                             for file[index] in root.list_window_files: FileRow {
@@ -6085,17 +6148,37 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // Details/list scroll cue — Fluent's idle thumb is 2px and easy to
+                // miss, so fade the bottom edge whenever more rows sit below.
+                if root.primary_list_more_below && !root.is_storage_view: Rectangle {
+                    z: 6;
+                    x: AppMetrics.pad;
+                    y: parent.height - AppMetrics.pad - 22px;
+                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    height: 22px;
+                    background: @linear-gradient(180deg,
+                        transparent 0%,
+                        AppMetrics.light_controls ? rgba(16, 24, 36, 0.12) : rgba(0, 0, 0, 0.42) 100%);
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "▾";
+                        color: ThemePalette.text_faint;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
                 if root.view_mode != "list" && !root.is_storage_view: ScrollView {
                     x: AppMetrics.pad;
                     y: AppMetrics.pad;
-                    // Match list view: reserve scroll_gutter so the vertical bar
-                    // never steals width from the icon grid when it appears
-                    // (Documents → GitHub used to reflow the whole layout).
-                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    // Full pane width; cells use file_area_w (gutter reserved) so
+                    // the Fluent bar never reflows columns or covers icons.
+                    width: parent.width - AppMetrics.pad * 2;
                     height: parent.height - AppMetrics.pad * 2;
                     viewport-y <=> root.primary_grid_scroll_y;
-                    viewport-width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
-                    viewport-height: Math.max(parent.height - AppMetrics.pad * 2, root.grid_rows * (root.grid_item_h + root.grid_gap));
+                    viewport-height: Math.max(self.height, root.grid_rows * (root.grid_item_h + root.grid_gap));
                     horizontal-scrollbar-policy: always-off;
                     changed height => {
                         root.primary_grid_viewport_h = self.height;
@@ -6399,6 +6482,26 @@ export component MainWindow inherits Window {
                             label: @tr("Refresh");
                             clicked => { root.command("refresh"); }
                         }
+                    }
+                }
+
+                if root.primary_grid_more_below && !root.is_storage_view: Rectangle {
+                    z: 6;
+                    x: AppMetrics.pad;
+                    y: parent.height - AppMetrics.pad - 22px;
+                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    height: 22px;
+                    background: @linear-gradient(180deg,
+                        transparent 0%,
+                        AppMetrics.light_controls ? rgba(16, 24, 36, 0.12) : rgba(0, 0, 0, 0.42) 100%);
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "▾";
+                        color: ThemePalette.text_faint;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
 
@@ -6721,11 +6824,10 @@ export component MainWindow inherits Window {
                 if root.view_mode == "list": ScrollView {
                     x: AppMetrics.pad;
                     y: 38px + root.secondary_filter_h + 32px;
-                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    width: parent.width - AppMetrics.pad * 2;
                     height: parent.height - 38px - root.secondary_filter_h - 32px - AppMetrics.pad;
                     viewport-y <=> root.secondary_list_scroll_y;
-                    viewport-width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
-                    viewport-height: Math.max(parent.height - 38px - root.secondary_filter_h - 32px - AppMetrics.pad, root.secondary_list_content_h);
+                    viewport-height: Math.max(self.height, root.secondary_list_content_h);
                     horizontal-scrollbar-policy: always-off;
                     changed height => {
                         root.secondary_list_viewport_h = self.height;
@@ -6736,7 +6838,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle {
                         y: root.secondary_list_window_y;
-                        width: parent.width;
+                        width: parent.width - AppMetrics.scroll_gutter;
                         VerticalLayout {
                             width: parent.width;
                             for file[index] in root.secondary_list_window_files: FileRow {
@@ -6767,16 +6869,34 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                if root.secondary_list_more_below || root.secondary_grid_more_below: Rectangle {
+                    z: 6;
+                    x: AppMetrics.pad;
+                    y: parent.height - AppMetrics.pad - 22px;
+                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    height: 22px;
+                    background: @linear-gradient(180deg,
+                        transparent 0%,
+                        AppMetrics.light_controls ? rgba(16, 24, 36, 0.12) : rgba(0, 0, 0, 0.42) 100%);
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "▾";
+                        color: ThemePalette.text_faint;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
                 if root.view_mode != "list": ScrollView {
                     x: AppMetrics.pad;
                     y: 38px + root.secondary_filter_h + AppMetrics.pad;
-                    // Same gutter as primary grid — keep dual-pane icon columns
-                    // stable when the secondary scrollbar appears.
-                    width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
+                    // Full pane width; cells use secondary_file_area_w (gutter reserved).
+                    width: parent.width - AppMetrics.pad * 2;
                     height: parent.height - 38px - root.secondary_filter_h - AppMetrics.pad * 2;
                     viewport-y <=> root.secondary_list_scroll_y;
-                    viewport-width: parent.width - AppMetrics.pad * 2 - AppMetrics.scroll_gutter;
-                    viewport-height: Math.max(parent.height - 38px - root.secondary_filter_h - AppMetrics.pad * 2, root.secondary_grid_rows * (root.secondary_grid_item_h + root.secondary_grid_gap));
+                    viewport-height: Math.max(self.height, root.secondary_grid_rows * (root.secondary_grid_item_h + root.secondary_grid_gap));
                     horizontal-scrollbar-policy: always-off;
                     changed height => {
                         root.secondary_grid_viewport_h = self.height;
@@ -10210,11 +10330,20 @@ export component MainWindow inherits Window {
         background: rgba(0, 0, 0, 0.42);
         TouchArea { clicked => { root.tool_overlay_close(); } }
         Rectangle {
+            // Properties (~6–8 rows) used to sit in a fixed 420px card with a
+            // 300px ScrollView — plenty of window left unused, yet the sheet
+            // still scrolled with almost no scrollbar cue. Size to content and
+            // available height so short sheets fit without a wheel flick.
+            property <length> card_w: root.tool_overlay_kind == "privacy" ? 620px : 520px;
+            property <length> card_h: root.tool_overlay_kind == "privacy" ? 560px
+                : (root.tool_overlay_kind == "properties"
+                    ? Math.min(640px, Math.max(280px, 128px + root.tool_overlay_items.length * 54px))
+                    : (root.tool_overlay_kind == "shortcuts" ? 520px : 420px));
             opacity: parent.shown;
-            x: (parent.width - min(root.tool_overlay_kind == "privacy" ? 620px : 520px, parent.width - 32px)) / 2;
-            y: (parent.height - min(root.tool_overlay_kind == "privacy" ? 560px : 420px, parent.height - 32px)) / 2 + parent.rise;
-            width: min(root.tool_overlay_kind == "privacy" ? 620px : 520px, parent.width - 32px);
-            height: min(root.tool_overlay_kind == "privacy" ? 560px : 420px, parent.height - 32px);
+            x: (parent.width - min(self.card_w, parent.width - 32px)) / 2;
+            y: (parent.height - min(self.card_h, parent.height - 32px)) / 2 + parent.rise;
+            width: min(self.card_w, parent.width - 32px);
+            height: min(self.card_h, parent.height - 32px);
             border-width: 1px;
             border-color: ThemePalette.border_strong;
             border-radius: AppMetrics.radius;
@@ -11462,9 +11591,11 @@ export global AppMetrics {
     in-out property <length> grid_w: 136px;
     in-out property <length> grid_h: 122px;
     in-out property <length> pad: 16px;
-    // Right inset reserved for vertical scroll bars (beyond pad). Kept tight so
-    // the bar sits near the pane edge without covering row / column text.
-    in-out property <length> scroll_gutter: 8px;
+    // Right inset reserved for Fluent's vertical scroll bar (14px track). Rows
+    // and headers stop this far short of the ScrollView edge so the bar never
+    // covers Type / Size text. Was 8px — the 14px overlay ate the meta column
+    // and the 2px idle thumb was easy to miss.
+    in-out property <length> scroll_gutter: 14px;
     // Settings dialog: extra lane so the hover-widened bar stays off content
     // and sits closer to the card's right edge.
     in-out property <length> settings_scroll_gutter: 18px;
