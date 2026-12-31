@@ -75,9 +75,11 @@ pub fn __test_detect_gpus() -> Vec<(String, u32, u64, bool, bool)> {
         })
         .collect()
 }
+mod archive_tools;
 mod cloud_files;
 mod content_index;
 mod durable_transfer;
+mod file_handlers;
 mod fantasy_icons;
 mod folder_filter;
 mod folder_sync;
@@ -3172,7 +3174,7 @@ fn file_type_for_query(path: &Path, metadata: &fs::Metadata) -> &'static str {
         | "tga" | "heic" | "heif" => "image",
         "mp4" | "mov" | "mkv" | "avi" | "webm" | "wmv" => "video",
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => "audio",
-        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" => "archive",
+        ext if archive_tools::is_archive_ext(ext) => "archive",
         "pdf" => "pdf",
         ext if is_text_ext(ext) => "text",
         _ => "file",
@@ -3180,7 +3182,7 @@ fn file_type_for_query(path: &Path, metadata: &fs::Metadata) -> &'static str {
 }
 
 fn is_archive_ext(ext: &str) -> bool {
-    matches!(ext, "zip" | "7z" | "rar" | "tar" | "gz" | "xz")
+    archive_tools::is_archive_ext(ext)
 }
 
 fn is_font_ext(ext: &str) -> bool {
@@ -5486,27 +5488,7 @@ fn publish_content_result(
 }
 
 fn find_7z() -> Option<PathBuf> {
-    if ProcessCommand::new("7z")
-        .arg("i")
-        .no_window()
-        .output()
-        .is_ok()
-    {
-        return Some(PathBuf::from("7z"));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        for candidate in [
-            r"C:\Program Files\7-Zip\7z.exe",
-            r"C:\Program Files (x86)\7-Zip\7z.exe",
-        ] {
-            let path = PathBuf::from(candidate);
-            if path.exists() {
-                return Some(path);
-            }
-        }
-    }
-    None
+    archive_tools::find_seven_zip()
 }
 
 fn list_zip_archive(path: &Path, max_items: usize) -> Result<Vec<ArchiveEntry>, String> {
@@ -5525,64 +5507,22 @@ fn list_zip_archive(path: &Path, max_items: usize) -> Result<Vec<ArchiveEntry>, 
     Ok(entries)
 }
 
-fn list_7z_archive(path: &Path, max_items: usize) -> Result<Vec<ArchiveEntry>, String> {
-    let seven_zip = find_7z().ok_or_else(|| "7-Zip was not found on this system.".to_string())?;
-    let output = ProcessCommand::new(seven_zip)
-        .arg("l")
-        .arg("-slt")
-        .arg(path)
-        .no_window()
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-
-    let mut entries = Vec::new();
-    let mut name = String::new();
-    let mut size = 0_u64;
-    let mut is_dir = false;
-    let mut encrypted = false;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(value) = line.strip_prefix("Path = ") {
-            if !name.is_empty() && entries.len() < max_items {
-                entries.push(ArchiveEntry {
-                    name: std::mem::take(&mut name),
-                    size,
-                    is_dir,
-                    encrypted,
-                });
-            }
-            name = value.to_string();
-            size = 0;
-            is_dir = false;
-            encrypted = false;
-        } else if let Some(value) = line.strip_prefix("Size = ") {
-            size = value.trim().parse().unwrap_or(0);
-        } else if let Some(value) = line.strip_prefix("Folder = ") {
-            is_dir = value.trim() == "+";
-        } else if let Some(value) = line.strip_prefix("Encrypted = ") {
-            encrypted = value.trim() == "+";
-        }
-    }
-    if !name.is_empty() && entries.len() < max_items {
-        entries.push(ArchiveEntry {
-            name,
-            size,
-            is_dir,
-            encrypted,
-        });
-    }
-    entries.retain(|entry| entry.name != path.to_string_lossy());
-    Ok(entries)
-}
-
 fn list_archive_entries(path: &Path, max_items: usize) -> Result<Vec<ArchiveEntry>, String> {
     let ext = extension(path);
     if ext == "zip" {
         list_zip_archive(path, max_items)
     } else {
-        list_7z_archive(path, max_items)
+        archive_tools::list_archive_with_backend(path, max_items).map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| ArchiveEntry {
+                    name: entry.name,
+                    size: entry.size,
+                    is_dir: entry.is_dir,
+                    encrypted: entry.encrypted,
+                })
+                .collect()
+        })
     }
 }
 
@@ -8551,40 +8491,14 @@ fn extract_archive_member_for_open(
             return Ok(out_path.clone());
         }
 
-        let seven_zip =
-            find_7z().ok_or_else(|| "7-Zip was not found on this system.".to_string())?;
+        if archive_tools::find_backend_for(src).is_none() {
+            return Err(archive_tools::missing_backend_message(src));
+        }
         // Stage under a nested folder so a failed extract never leaves a
         // publishable file at the final cache path.
         let stage_dir = out_dir.join("stage");
         fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-        let mut command = ProcessCommand::new(seven_zip);
-        command
-            .arg("e")
-            .arg(src)
-            .arg(format!("-o{}", stage_dir.display()))
-            .arg("-aoa")
-            .arg("-y")
-            .arg(&member);
-        if let Some(password) = password.filter(|p| !p.is_empty()) {
-            command.arg(format!("-p{password}"));
-        } else {
-            // Avoid interactive password prompts hanging a background worker.
-            command.arg("-p");
-        }
-        command.no_window();
-        let output = command.output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                "7-Zip could not extract that file.".to_string()
-            };
-            return Err(detail);
-        }
+        archive_tools::extract_member_with_backend(src, &member, &stage_dir, password)?;
         let staged = {
             let direct = stage_dir.join(&file_name);
             if direct.is_file() {
@@ -9003,7 +8917,9 @@ fn extract_with_7z(
     password: Option<&str>,
     conflict: &str,
 ) -> Result<(), String> {
-    let seven_zip = find_7z().ok_or_else(|| "7-Zip was not found on this system.".to_string())?;
+    if archive_tools::find_backend_for(src).is_none() {
+        return Err(archive_tools::missing_backend_message(src));
+    }
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     // Prefer declared uncompressed sizes from a listing when available so the
     // progress bar tracks extracted payload, not the compressed archive length.
@@ -9044,45 +8960,16 @@ fn extract_with_7z(
         );
         return Err(OP_CANCELLED.to_string());
     }
-    let overwrite = match conflict {
-        "replace" => "-aoa",
-        "skip" => "-aos",
-        _ => "-aou",
-    };
-    let mut command = ProcessCommand::new(seven_zip);
-    command
-        .arg("x")
-        .arg(src)
-        .arg(format!("-o{}", dest.display()))
-        .arg(overwrite)
-        .arg("-y");
-    if let Some(password) = password {
-        command.arg(format!("-p{password}"));
-    } else {
-        // Avoid interactive password prompts hanging a background worker.
-        command.arg("-p");
-    }
-    for item in selected {
-        command.arg(item);
-    }
-    command.no_window();
-    let output = command.output().map_err(|e| e.to_string())?;
-    if output.status.success() {
-        state.invalidate_path(dest);
-        state.queue_finish(op_id, "done", "Extracted", total, started.elapsed());
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let error = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            "7-Zip extraction failed.".to_string()
-        };
-        state.queue_finish(op_id, "failed", error.clone(), 0, started.elapsed());
-        Err(error)
+    match archive_tools::extract_archive_with_backend(src, dest, selected, password, conflict) {
+        Ok(()) => {
+            state.invalidate_path(dest);
+            state.queue_finish(op_id, "done", "Extracted", total, started.elapsed());
+            Ok(())
+        }
+        Err(error) => {
+            state.queue_finish(op_id, "failed", error.clone(), 0, started.elapsed());
+            Err(error)
+        }
     }
 }
 
@@ -9117,6 +9004,17 @@ fn archive_has_encrypted_entries(path: &str) -> bool {
     list_archive_entries(Path::new(path), 2_000)
         .map(|entries| entries.iter().any(|entry| entry.encrypted))
         .unwrap_or(false)
+}
+
+fn archive_member_is_encrypted(path: &str, member: &str) -> bool {
+    let member = normalize_archive_prefix(member);
+    list_archive_entries(Path::new(path), 100_000)
+        .map(|entries| {
+            entries.iter().any(|entry| {
+                entry.encrypted && normalize_archive_prefix(&entry.name) == member
+            })
+        })
+        .unwrap_or_else(|_| archive_has_encrypted_entries(path))
 }
 
 fn create_zip_archive_impl(state: &AppState, paths: &[String], dest: &Path) -> Result<(), String> {
@@ -9265,7 +9163,7 @@ fn create_archive_impl(state: &AppState, paths: &[String], dest: &str) -> Result
 
     let seven_zip = find_7z().ok_or_else(|| {
         format!(
-            "{} creation needs 7-Zip installed or available on PATH.",
+            "{} creation needs 7-Zip, NanaZip, or PeaZip installed.",
             ext.to_uppercase()
         )
     })?;
@@ -9275,26 +9173,16 @@ fn create_archive_impl(state: &AppState, paths: &[String], dest: &str) -> Result
         .sum();
     let op_id = state.queue_start("archive", "", Some(&dst.to_string_lossy()), total);
     let started = Instant::now();
-    let archive_type = match ext.as_str() {
-        "7z" => "7z",
-        "tar" | "tar.gz" | "tgz" => "tgzip",
-        _ => "7z",
-    };
-    let mut command = ProcessCommand::new(seven_zip);
-    command.arg("a").arg(format!("-t{archive_type}")).arg(&dst);
-    for path in paths {
-        command.arg(path);
-    }
-    command.no_window();
-    let output = command.output().map_err(|e| e.to_string())?;
-    if output.status.success() {
-        state.invalidate_path(&dst);
-        state.queue_finish(op_id, "done", "Archive created", total, started.elapsed());
-        Ok(())
-    } else {
-        let error = String::from_utf8_lossy(&output.stderr).to_string();
-        state.queue_finish(op_id, "failed", error.clone(), 0, started.elapsed());
-        Err(error)
+    match archive_tools::create_archive_with_seven_zip(&seven_zip, paths, &dst, &ext) {
+        Ok(()) => {
+            state.invalidate_path(&dst);
+            state.queue_finish(op_id, "done", "Archive created", total, started.elapsed());
+            Ok(())
+        }
+        Err(error) => {
+            state.queue_finish(op_id, "failed", error.clone(), 0, started.elapsed());
+            Err(error)
+        }
     }
 }
 
@@ -10084,6 +9972,8 @@ struct NativeController {
     files_model: Option<ModelRc<FileItem>>,
     search_query: String,
     search_all_scope: bool,
+    /// True when the current search was started from the secondary pane.
+    search_secondary: bool,
     history: Vec<String>,
     history_index: usize,
     // Per-folder scroll memory keyed by "{path}\u{1}list" / "{path}\u{1}grid"
@@ -14022,7 +13912,7 @@ mod open_file_routing_tests {
 
     #[test]
     fn archive_extensions_stay_in_app() {
-        for ext in ["zip", "7z", "rar", "tar", "gz", "xz"] {
+        for ext in ["zip", "7z", "rar", "tar", "gz", "xz", "tgz", "bz2", "zst", "cab", "iso"] {
             assert!(is_archive_ext(ext), "{ext}");
         }
     }
@@ -14934,6 +14824,9 @@ fn native_rename_inner(
         return Err("Name cannot contain path separators".to_string());
     }
 
+    if let Some(error) = virtual_path_mutation_error(path) {
+        return Err(error.to_string());
+    }
     let src = PathBuf::from(path);
     let parent = src.parent().ok_or("No parent directory")?;
     let dst = parent.join(new_name);
@@ -15115,6 +15008,11 @@ fn record_recycle_success(state: &AppState, paths: &[String]) {
 fn recycle_paths_resilient(state: &AppState, paths: &[String]) -> Result<usize, String> {
     if paths.is_empty() {
         return Ok(0);
+    }
+    if let Some(path) = paths.iter().find(|path| is_virtual_nav_path(path)) {
+        return Err(virtual_path_mutation_error(path)
+            .unwrap_or("That location cannot be changed from here.")
+            .to_string());
     }
     release_watchers_blocking_paths(state, paths);
 
@@ -15672,13 +15570,15 @@ fn entry_type(entry: &FileEntry) -> String {
     if entry.kind == FileKind::Directory {
         return "Folder".to_string();
     }
-    match entry
+    let ext = entry
         .extension
         .as_deref()
         .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
+        .to_lowercase();
+    if let Some(shell_name) = file_handlers::friendly_type_name(&ext) {
+        return shell_name;
+    }
+    match ext.as_str() {
         "" => "File".to_string(),
         "jpg" | "jpeg" => "JPEG image".to_string(),
         "png" => "PNG image".to_string(),
@@ -15688,12 +15588,14 @@ fn entry_type(entry: &FileEntry) -> String {
         "md" => "Markdown".to_string(),
         "txt" => "Text document".to_string(),
         "zip" => "ZIP archive".to_string(),
+        "rar" => "RAR archive".to_string(),
+        "7z" => "7-Zip archive".to_string(),
         "rs" => "Rust source".to_string(),
         "js" => "JavaScript".to_string(),
         "ts" => "TypeScript".to_string(),
         "html" => "HTML document".to_string(),
         "css" => "CSS stylesheet".to_string(),
-        ext => format!("{} file", ext.to_uppercase()),
+        other => format!("{} file", other.to_uppercase()),
     }
 }
 
@@ -16952,6 +16854,16 @@ fn is_virtual_nav_path(path: &str) -> bool {
         || path.starts_with(ARCHIVE_SCHEME)
 }
 
+fn virtual_path_mutation_error(path: &str) -> Option<&'static str> {
+    if path.starts_with(ARCHIVE_SCHEME) {
+        Some("Archive contents are read-only. Extract the files first.")
+    } else if is_virtual_nav_path(path) {
+        Some("That location cannot be changed from here.")
+    } else {
+        None
+    }
+}
+
 fn navigation_display_path(current_path: &str, archive: Option<&ArchiveView>) -> String {
     if let Some(archive) = archive {
         return archive_display_path(&archive.archive_path, &archive.prefix);
@@ -17324,6 +17236,7 @@ impl NativeController {
             files_model: None,
             search_query: String::new(),
             search_all_scope: false,
+            search_secondary: false,
             history: vec![current_path.clone()],
             history_index: 0,
             path_scroll: HashMap::new(),
@@ -18284,10 +18197,15 @@ impl NativeController {
     }
 
     fn search_root(&self) -> String {
-        if self.search_all_scope {
-            drive_root_for_path(&self.current_path)
+        let base = if self.search_secondary && !self.secondary_path.is_empty() {
+            self.secondary_path.clone()
         } else {
             self.current_path.clone()
+        };
+        if self.search_all_scope {
+            drive_root_for_path(&base)
+        } else {
+            base
         }
     }
 
@@ -18675,22 +18593,36 @@ impl NativeController {
     }
 
     fn update_status(&mut self, ui: &MainWindow) {
-        let total = self.visible_files.len();
-        let sel = &self.selected_set;
+        let secondary = self.active_pane == ActivePane::Secondary;
+        let files = if secondary {
+            self.secondary_visible_files.clone()
+        } else {
+            self.visible_files.clone()
+        };
+        let sel = if secondary {
+            self.secondary_selected_set.clone()
+        } else {
+            self.selected_set.clone()
+        };
+        let total = files.len();
         let sel_count = sel.len();
 
         let left = if sel_count == 0 {
-            if self.status_cached_total != total {
-                self.status_cached_total = total;
-                self.status_cached_dirs = self
-                    .visible_files
+            let dirs = if !secondary && self.status_cached_total == total {
+                self.status_cached_dirs
+            } else {
+                let dirs = files
                     .iter()
                     .filter(|e| e.kind == FileKind::Directory)
                     .count();
-            }
-            let dirs = self.status_cached_dirs;
-            let files = total - dirs;
-            match (dirs, files) {
+                if !secondary {
+                    self.status_cached_total = total;
+                    self.status_cached_dirs = dirs;
+                }
+                dirs
+            };
+            let files_n = total - dirs;
+            match (dirs, files_n) {
                 (0, f) => format!("{f} file{}", if f == 1 { "" } else { "s" }),
                 (d, 0) => format!("{d} folder{}", if d == 1 { "" } else { "s" }),
                 (d, f) => format!(
@@ -18705,7 +18637,7 @@ impl NativeController {
             // Pathfinder failed to read the folder after an extract.
             let selected_entries: Vec<&FileEntry> = sel
                 .iter()
-                .filter_map(|&i| self.visible_files.get(i))
+                .filter_map(|&i| files.get(i))
                 .collect();
             let file_size: u64 = selected_entries
                 .iter()
@@ -18728,13 +18660,23 @@ impl NativeController {
         ui.set_status_left(ss(left));
 
         // Status right shows path + free space on the current drive when available.
-        let shown_path = self
-            .active_archive
-            .as_ref()
-            .map(|archive| archive_display_path(&archive.archive_path, &archive.prefix))
-            .unwrap_or_else(|| self.current_path.clone());
-        let current_path = self.current_path.clone();
-        let right = match self.drive_space_for_status(&current_path) {
+        let current_path = self.active_directory().to_string();
+        let shown_path = if let Some((archive_path, prefix)) =
+            parse_archive_virtual_path(&current_path)
+        {
+            archive_display_path(&archive_path, &prefix)
+        } else if !secondary {
+            self.active_archive
+                .as_ref()
+                .map(|archive| archive_display_path(&archive.archive_path, &archive.prefix))
+                .unwrap_or_else(|| current_path.clone())
+        } else {
+            current_path.clone()
+        };
+        let space_path = parse_archive_virtual_path(&current_path)
+            .map(|(archive_path, _)| archive_path)
+            .unwrap_or(current_path);
+        let right = match self.drive_space_for_status(&space_path) {
             Some((free, total)) => format!(
                 "{} | {} free of {}",
                 shown_path,
@@ -18750,7 +18692,11 @@ impl NativeController {
     /// Call after `update_models` / any path that clears or rebuilds selection
     /// without going through `update_selection_in_model`.
     fn selection_has_archive(&self) -> bool {
-        if self.active_archive.is_some() {
+        if self.active_pane == ActivePane::Secondary {
+            if parse_archive_virtual_path(&self.secondary_path).is_some() {
+                return true;
+            }
+        } else if self.active_archive.is_some() {
             return true;
         }
         !self.selected_disk_archives().is_empty()
@@ -21607,7 +21553,12 @@ impl NativeController {
         ui.set_folder_changed_banner(false);
         self.sync_active_pane(ui);
         if self.active_pane == ActivePane::Secondary {
-            self.refresh_secondary_listing(ui);
+            if self.search_secondary && !self.search_query.trim().is_empty() {
+                let query = self.search_query.clone();
+                self.search(ui, query);
+            } else {
+                self.refresh_secondary_listing(ui);
+            }
             return;
         }
         if !self.search_query.trim().is_empty() && !is_virtual_nav_path(&self.current_path) {
@@ -22452,7 +22403,7 @@ impl NativeController {
         ui.set_preview_show_rendered(false);
         ui.set_preview_rendered(ss(""));
 
-        if let Some(archive) = &self.active_archive {
+        if entry.path.starts_with(ARCHIVE_SCHEME) {
             self.preview_generation.fetch_add(1, Ordering::SeqCst);
             ui.set_preview_is_image(false);
             ui.set_preview_is_media(false);
@@ -22465,12 +22416,12 @@ impl NativeController {
                 "Archive file. Double-click to open a temporary copy, or use Extract Here to unpack."
                     .to_string()
             }));
+            let (archive_path, prefix) = parse_archive_virtual_path(&entry.path)
+                .unwrap_or_else(|| (entry.path.clone(), String::new()));
             ui.set_preview_meta(ss(format!(
                 "Archive: {}\nInside: {}\nSize: {}\nType: {}",
-                archive.archive_path,
-                parse_archive_virtual_path(&entry.path)
-                    .map(|(_, prefix)| prefix)
-                    .unwrap_or_default(),
+                archive_path,
+                prefix,
                 format_size_short(entry.size),
                 entry_type(&entry)
             )));
@@ -22710,6 +22661,30 @@ impl NativeController {
         }
     }
 
+    fn go_back_active(&mut self, ui: &MainWindow) {
+        if self.active_pane == ActivePane::Secondary {
+            self.secondary_go_back(ui);
+        } else {
+            self.go_back(ui);
+        }
+    }
+
+    fn go_forward_active(&mut self, ui: &MainWindow) {
+        if self.active_pane == ActivePane::Secondary {
+            self.secondary_go_forward(ui);
+        } else {
+            self.go_forward(ui);
+        }
+    }
+
+    fn go_up_active(&mut self, ui: &MainWindow) {
+        if self.active_pane == ActivePane::Secondary {
+            self.secondary_go_up(ui);
+        } else {
+            self.go_up(ui);
+        }
+    }
+
     fn go_back(&mut self, ui: &MainWindow) {
         // Storage drill-in: Back / mouse back returns to the bucket overview
         // before leaving the storage view entirely.
@@ -22808,13 +22783,17 @@ impl NativeController {
     /// the index / current listing (not file names).
     fn search_by_path(&mut self, ui: &MainWindow, query: &str, navigate_if_dir: bool) -> bool {
         self.search_query = query.to_string();
-        let resolved = resolve_path_query(query, &self.current_path);
+        let resolved = resolve_path_query(query, &self.search_root());
         let resolved_str = resolved.to_string_lossy().into_owned();
 
         if navigate_if_dir && resolved.is_dir() {
             self.search_query.clear();
             ui.set_search_text(ss(""));
-            self.navigate(ui, resolved_str, true);
+            if self.search_secondary {
+                self.secondary_navigate(ui, resolved_str);
+            } else {
+                self.navigate(ui, resolved_str, true);
+            }
             return true;
         }
 
@@ -22824,7 +22803,11 @@ impl NativeController {
                 let parent_str = parent.to_string_lossy().into_owned();
                 self.search_query.clear();
                 ui.set_search_text(ss(""));
-                self.navigate(ui, parent_str, true);
+                if self.search_secondary {
+                    self.secondary_navigate(ui, parent_str);
+                } else {
+                    self.navigate(ui, parent_str, true);
+                }
                 if let Some(idx) = self
                     .visible_files
                     .iter()
@@ -22841,8 +22824,17 @@ impl NativeController {
 
         if navigate_if_dir {
             if let Some(existing) = deepest_existing_directory(&resolved) {
-                if !same_path_string(&existing.to_string_lossy(), &self.current_path) {
-                    self.navigate(ui, existing.to_string_lossy().into_owned(), true);
+                let here = if self.search_secondary {
+                    self.secondary_path.as_str()
+                } else {
+                    self.current_path.as_str()
+                };
+                if !same_path_string(&existing.to_string_lossy(), here) {
+                    if self.search_secondary {
+                        self.secondary_navigate(ui, existing.to_string_lossy().into_owned());
+                    } else {
+                        self.navigate(ui, existing.to_string_lossy().into_owned(), true);
+                    }
                     self.search_query = query.to_string();
                     ui.set_search_text(ss(query));
                 }
@@ -22852,8 +22844,12 @@ impl NativeController {
         let pattern = expand_path_query(query);
         let pattern_lower = pattern.trim_end_matches(['\\', '/']).to_ascii_lowercase();
 
-        let mut matches: Vec<FileEntry> = self
-            .files
+        let source_files = if self.search_secondary {
+            &self.secondary_files
+        } else {
+            &self.files
+        };
+        let mut matches: Vec<FileEntry> = source_files
             .iter()
             .filter(|e| {
                 let p = e.path.to_ascii_lowercase();
@@ -22879,9 +22875,15 @@ impl NativeController {
 
         sort_entries(&mut matches);
         self.search_results = matches;
-        self.apply_filter();
+        if self.search_secondary {
+            self.secondary_visible_files = self.search_results.clone();
+            self.apply_secondary_filter();
+            self.update_secondary_models(ui);
+        } else {
+            self.apply_filter();
+            self.update_models(ui);
+        }
         ui.set_empty_state(ss(""));
-        self.update_models(ui);
         self.update_status(ui);
         ui.set_status_right(ss(format!(
             "Path matches in {}",
@@ -22891,13 +22893,22 @@ impl NativeController {
     }
 
     fn search(&mut self, ui: &MainWindow, query: String) {
+        self.search_secondary =
+            self.active_pane == ActivePane::Secondary && !self.secondary_path.is_empty();
         self.search_query = query;
         self.search_results.clear();
         self.search_snippets.clear();
-        self.selected_index = -1;
-        self.selected_set.clear();
-        self.select_anchor = -1;
-        self.files_model = None;
+        if self.search_secondary {
+            self.secondary_selected_index = -1;
+            self.secondary_selected_set.clear();
+            self.secondary_select_anchor = -1;
+            self.secondary_files_model = None;
+        } else {
+            self.selected_index = -1;
+            self.selected_set.clear();
+            self.select_anchor = -1;
+            self.files_model = None;
+        }
         let trimmed = self.search_query.trim().to_string();
         let trimmed_lower = trimmed.to_ascii_lowercase();
         let search_root = self.search_root();
@@ -22905,21 +22916,30 @@ impl NativeController {
             self.search_all_scope || is_filesystem_root(std::path::Path::new(&search_root));
 
         if trimmed.is_empty() {
-            self.apply_filter();
-            ui.set_empty_state(ss(""));
-            self.update_models(ui);
+            if self.search_secondary {
+                self.refresh_secondary_listing(ui);
+            } else {
+                self.apply_filter();
+                ui.set_empty_state(ss(""));
+                self.update_models(ui);
+            }
             return;
         }
 
         if trimmed_lower.starts_with("tag:") || trimmed_lower.starts_with("smart:") {
-            self.apply_filter();
-            ui.set_empty_state(ss(""));
-            self.update_models(ui);
+            if self.search_secondary {
+                self.apply_secondary_filter();
+                self.update_secondary_models(ui);
+            } else {
+                self.apply_filter();
+                ui.set_empty_state(ss(""));
+                self.update_models(ui);
+            }
             return;
         }
 
         if looks_like_path_query(&trimmed) {
-            let resolved = resolve_path_query(&trimmed, &self.current_path);
+            let resolved = resolve_path_query(&trimmed, &search_root);
             let ends_with_sep = trimmed.ends_with('\\') || trimmed.ends_with('/');
             // Trailing slash means "open this folder" while typing.
             if resolved.is_dir() && ends_with_sep {
@@ -22934,24 +22954,39 @@ impl NativeController {
                     "Press Enter to open {}",
                     expand_path_query(&trimmed)
                 )));
-                self.visible_files.clear();
-                self.update_models(ui);
+                if self.search_secondary {
+                    self.secondary_visible_files.clear();
+                    self.update_secondary_models(ui);
+                } else {
+                    self.visible_files.clear();
+                    self.update_models(ui);
+                }
                 return;
             }
             ui.set_empty_state(ss(format!(
                 "No path matches for \"{}\"",
                 expand_path_query(&trimmed)
             )));
-            self.visible_files.clear();
-            self.update_models(ui);
+            if self.search_secondary {
+                self.secondary_visible_files.clear();
+                self.update_secondary_models(ui);
+            } else {
+                self.visible_files.clear();
+                self.update_models(ui);
+            }
             return;
         }
 
         if trimmed.len() < 2 && !self.search_all_scope && !drive_wide {
-            self.visible_files.clear();
+            if self.search_secondary {
+                self.secondary_visible_files.clear();
+                self.update_secondary_models(ui);
+            } else {
+                self.visible_files.clear();
+                self.update_models(ui);
+            }
             ui.set_empty_state(ss("Type at least 2 characters to search"));
             ui.set_status_right(ss(format!("{search_root} | type 2+ characters")));
-            self.update_models(ui);
             return;
         }
 
@@ -22962,13 +22997,18 @@ impl NativeController {
 
         // Index / Windows Search / live scan run on a worker thread so typing
         // in large folders or whole-drive queries never blocks the UI thread.
-        self.visible_files.clear();
+        if self.search_secondary {
+            self.secondary_visible_files.clear();
+            self.update_secondary_models(ui);
+        } else {
+            self.visible_files.clear();
+            self.update_models(ui);
+        }
         ui.set_empty_state(ss(if drive_wide {
             "Searching drive..."
         } else {
             "Searching..."
         }));
-        self.update_models(ui);
         self.schedule_background_search(ui, trimmed);
     }
 
@@ -24050,6 +24090,14 @@ impl NativeController {
         }
     }
 
+    fn secondary_go_forward(&mut self, ui: &MainWindow) {
+        if self.secondary_history_pos + 1 < self.secondary_history.len() {
+            self.secondary_history_pos += 1;
+            let path = self.secondary_history[self.secondary_history_pos].clone();
+            self.secondary_navigate_impl(ui, path, false);
+        }
+    }
+
     fn sort_secondary_column(&mut self, ui: &MainWindow, col: &str) {
         if self.secondary_sort_by == col {
             self.secondary_sort_dir = if self.secondary_sort_dir == "asc" {
@@ -24505,6 +24553,17 @@ impl NativeController {
             "image-tools" => self.show_image_tools(ui),
             "archive-browser" => self.show_archive_browser(ui),
             "extract-here" => self.extract_selected_archive(ui),
+            "open-default-app" => {
+                if let Some(entry) = self.selected_entry() {
+                    if entry.path.starts_with(ARCHIVE_SCHEME) {
+                        self.show_toast(ui, "Extract the archive file before opening it in another app.");
+                    } else {
+                        open_file_detached(entry.path);
+                    }
+                } else {
+                    self.show_toast(ui, "Select a file first.");
+                }
+            }
             "create-zip" => self.create_archive_from_selection(ui, "zip"),
             "create-7z" => self.create_archive_from_selection(ui, "7z"),
             "create-tar-gz" => self.create_archive_from_selection(ui, "tar.gz"),
@@ -24522,7 +24581,15 @@ impl NativeController {
                 if paths.is_empty() {
                     self.show_toast(ui, "Select a file first.");
                 } else {
-                    let text = paths.join("\r\n");
+                    let text = paths
+                        .iter()
+                        .map(|path| {
+                            parse_archive_virtual_path(path)
+                                .map(|(archive, prefix)| archive_display_path(&archive, &prefix))
+                                .unwrap_or_else(|| path.clone())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
                     match copy_text_to_clipboard(&text) {
                         Ok(()) => self.show_toast_kind(
                             ui,
@@ -24747,14 +24814,18 @@ impl NativeController {
                 }
             }
             "empty-trash" => self.prompt_empty_recycle_bin(ui),
-            "go-back" => self.go_back(ui),
-            "go-forward" => self.go_forward(ui),
-            "go-up" => self.go_up(ui),
+            "go-back" => self.go_back_active(ui),
+            "go-forward" => self.go_forward_active(ui),
+            "go-up" => self.go_up_active(ui),
             "focus-address" => {
-                ui.set_address_text(ss(&self.current_path));
-                ui.set_address_editing(true);
-                let n = ui.get_address_focus_nonce();
-                ui.set_address_focus_nonce(n.wrapping_add(1));
+                if self.active_pane == ActivePane::Secondary {
+                    ui.set_secondary_addr_editing(true);
+                } else {
+                    ui.set_address_text(ss(&self.current_path));
+                    ui.set_address_editing(true);
+                    let n = ui.get_address_focus_nonce();
+                    ui.set_address_focus_nonce(n.wrapping_add(1));
+                }
             }
             "view-compact" => self.set_view(ui, "compact"),
             "share" => self.share_selected(ui),
@@ -24914,6 +24985,14 @@ impl NativeController {
     }
 
     fn prompt_new_folder(&mut self, ui: &MainWindow) {
+        if is_virtual_nav_path(self.active_directory()) {
+            self.show_toast(
+                ui,
+                virtual_path_mutation_error(self.active_directory())
+                    .unwrap_or("That location cannot be changed from here."),
+            );
+            return;
+        }
         self.pending_prompt = Some(PendingPrompt::NewFolder);
         ui.set_prompt_kind(ss("text"));
         ui.set_prompt_title(ss("New folder"));
@@ -24922,6 +25001,14 @@ impl NativeController {
     }
 
     fn prompt_new_file(&mut self, ui: &MainWindow) {
+        if is_virtual_nav_path(self.active_directory()) {
+            self.show_toast(
+                ui,
+                virtual_path_mutation_error(self.active_directory())
+                    .unwrap_or("That location cannot be changed from here."),
+            );
+            return;
+        }
         self.pending_prompt = Some(PendingPrompt::NewFile);
         ui.set_prompt_kind(ss("text"));
         ui.set_prompt_title(ss("New file"));
@@ -25157,6 +25244,14 @@ impl NativeController {
 
     fn prompt_delete(&mut self, ui: &MainWindow) {
         let paths = self.selected_paths();
+        if let Some(path) = paths.iter().find(|path| is_virtual_nav_path(path)) {
+            self.show_toast(
+                ui,
+                virtual_path_mutation_error(path)
+                    .unwrap_or("That location cannot be changed from here."),
+            );
+            return;
+        }
         let n = paths.len();
         if n > 1 {
             ui.set_confirm_text(ss(format!("Send {n} items to the Recycle Bin?")));
@@ -25676,6 +25771,15 @@ impl NativeController {
         if paths.is_empty() {
             return;
         }
+        if let Some(path) = paths.iter().find(|path| is_virtual_nav_path(path)) {
+            ui.set_confirm_visible(false);
+            self.show_toast(
+                ui,
+                virtual_path_mutation_error(path)
+                    .unwrap_or("That location cannot be changed from here."),
+            );
+            return;
+        }
         ui.set_confirm_visible(false);
 
         if from_storage_cleanup {
@@ -25698,6 +25802,8 @@ impl NativeController {
         let app_state = self.app_state.clone();
         let operation_ready = self.operation_ready.clone();
         let pending_result = self.pending_operation_result.clone();
+        let failed_secondary = self.active_pane == ActivePane::Secondary;
+        let failed_secondary_path = self.secondary_path.clone();
         std::thread::spawn(move || {
             let result = match native_delete_all_fast(&app_state, &paths) {
                 Ok(deleted) => {
@@ -25728,9 +25834,9 @@ impl NativeController {
                     message: err,
                     kind: "error".to_string(),
                     // Restore listing if the shell op failed after optimistic remove.
-                    refresh: true,
+                    refresh: !failed_secondary,
                     refresh_both_panes: false,
-                    secondary_refresh_path: None,
+                    secondary_refresh_path: failed_secondary.then_some(failed_secondary_path),
                     navigate_path: None,
                     clear_clipboard: false,
                     invalidate_dirs: Vec::new(),
@@ -27125,36 +27231,63 @@ impl NativeController {
             return;
         }
         let path = paths[0].clone();
-        let meta = fs::metadata(&path).ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let modified = meta.as_ref().map(|m| unix_secs(m.modified())).unwrap_or(0);
+        let selected = self.selected_entry();
+        let archive_member = path.starts_with(ARCHIVE_SCHEME);
+        let meta = if archive_member {
+            None
+        } else {
+            fs::metadata(&path).ok()
+        };
+        let is_dir = selected
+            .as_ref()
+            .map(|entry| entry.kind == FileKind::Directory)
+            .unwrap_or_else(|| meta.as_ref().map(|m| m.is_dir()).unwrap_or(false));
+        let size = selected
+            .as_ref()
+            .map(|entry| entry.size)
+            .or_else(|| meta.as_ref().map(|m| m.len()))
+            .unwrap_or(0);
+        let modified = selected
+            .as_ref()
+            .map(|entry| entry.modified)
+            .or_else(|| meta.as_ref().map(|m| unix_secs(m.modified())))
+            .unwrap_or(0);
         let name = Path::new(&path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
-        let ext = Path::new(&path)
-            .extension()
-            .map(|e| e.to_string_lossy().into_owned())
+        let ext = selected
+            .as_ref()
+            .and_then(|entry| entry.extension.clone())
+            .or_else(|| {
+                Path::new(&path)
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         let tag = self.tags.get(&path).cloned().unwrap_or_default();
         let kind = if path.starts_with("recycle://") {
             "Recycle Bin item".to_string()
+        } else if let Some(entry) = selected.as_ref() {
+            entry_type(entry)
         } else if is_dir {
             "Folder".to_string()
         } else if ext.is_empty() {
             "File".to_string()
         } else {
-            format!(".{ext} file")
+            file_handlers::friendly_type_name(&ext).unwrap_or_else(|| format!(".{ext} file"))
         };
         // Info rows use title (label) + meta (value) so the overlay can lay
         // them out as two columns. Never put a sentinel like "info" in meta —
         // that string was painted on the right and overlapped the label.
+        let display_path = parse_archive_virtual_path(&path)
+            .map(|(archive, prefix)| archive_display_path(&archive, &prefix))
+            .unwrap_or_else(|| path.clone());
         let mut items = vec![
             ToolListItem {
                 id: ss("copy-path"),
                 title: ss(&i18n::t("Copy path")),
-                subtitle: ss(&path),
+                subtitle: ss(&display_path),
                 meta: ss(""),
                 enabled: true,
                 accent: color("#4f9cff"),
@@ -27188,6 +27321,18 @@ impl NativeController {
                 accent: color("#7f8b9d"),
             },
         ];
+        if !is_dir && !ext.is_empty() {
+            if let Some(app) = file_handlers::default_app_name_for_ext(&ext) {
+                items.push(ToolListItem {
+                    id: ss(""),
+                    title: ss(&i18n::t("Opens with")),
+                    subtitle: ss(""),
+                    meta: ss(&app),
+                    enabled: false,
+                    accent: color("#7f8b9d"),
+                });
+            }
+        }
         if !tag.is_empty() {
             items.push(ToolListItem {
                 id: ss(""),
@@ -27236,6 +27381,10 @@ impl NativeController {
             return;
         }
         let path = paths[0].clone();
+        if path.starts_with(ARCHIVE_SCHEME) {
+            self.show_toast(ui, "Extract the archive file before using Open With.");
+            return;
+        }
         if Path::new(&path).is_dir() {
             self.show_toast(ui, "Open With applies to files, not folders.");
             return;
@@ -27249,24 +27398,44 @@ impl NativeController {
         } else {
             format!(".{ext}")
         };
-        let items = vec![
-            ToolListItem {
-                id: ss(format!("choose:{path}")),
-                title: ss(&i18n::t("Choose another app…")),
-                subtitle: ss(&i18n::t("Pick an app for this one time")),
-                meta: ss(""),
+        let mut items = Vec::new();
+        for handler in file_handlers::list_handlers_for_path(&path) {
+            let subtitle = if handler.is_default {
+                i18n::t("Default app for this file type")
+            } else if handler.executable.is_empty() {
+                i18n::t("Installed app")
+            } else {
+                handler.executable.clone()
+            };
+            items.push(ToolListItem {
+                id: ss(format!("handler\u{1}{}\u{1}{path}", handler.executable)),
+                title: ss(&handler.name),
+                subtitle: ss(subtitle),
+                meta: ss(if handler.is_default {
+                    i18n::t("Default")
+                } else {
+                    String::new()
+                }),
                 enabled: true,
-                accent: color("#4f9cff"),
-            },
-            ToolListItem {
-                id: ss(format!("set-default:{path}")),
-                title: ss(format!("{} {}", i18n::t("Set as default for"), ext_label)),
-                subtitle: ss(&i18n::t("Always open this type with the app you pick")),
-                meta: ss(""),
-                enabled: true,
-                accent: color("#37b26c"),
-            },
-        ];
+                accent: color(if handler.is_default { "#37b26c" } else { "#4f9cff" }),
+            });
+        }
+        items.push(ToolListItem {
+            id: ss(format!("choose:{path}")),
+            title: ss(&i18n::t("Choose another app…")),
+            subtitle: ss(&i18n::t("Pick an app for this one time")),
+            meta: ss(""),
+            enabled: true,
+            accent: color("#4f9cff"),
+        });
+        items.push(ToolListItem {
+            id: ss(format!("set-default:{path}")),
+            title: ss(format!("{} {}", i18n::t("Set as default for"), ext_label)),
+            subtitle: ss(&i18n::t("Always open this type with the app you pick")),
+            meta: ss(""),
+            enabled: true,
+            accent: color("#37b26c"),
+        });
         ui.set_tool_overlay_kind(ss("open-with"));
         ui.set_tool_overlay_title(ss(&i18n::t("Open With")));
         ui.set_tool_overlay_subtitle(ss(&path));
@@ -27691,7 +27860,7 @@ impl NativeController {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| member.clone());
-        if archive_has_encrypted_entries(&archive_path) {
+        if archive_member_is_encrypted(&archive_path, &member) {
             self.pending_prompt = Some(PendingPrompt::ArchiveOpen {
                 archive_path,
                 member,
@@ -27761,13 +27930,8 @@ impl NativeController {
     }
 
     fn archive_extract_dest_for(&self, archive_name: &str) -> String {
-        let candidate = PathBuf::from(self.active_directory()).join(
-            Path::new(archive_name)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        );
+        let candidate = PathBuf::from(self.active_directory())
+            .join(archive_tools::archive_extract_stem(archive_name));
         // Drop leftover 0-byte stub files so extract creates `Name/` instead of
         // leaving a fake empty `Name` beside a real `Name (1)/` folder.
         clear_zero_byte_extract_stub(&candidate);
@@ -27904,6 +28068,49 @@ impl NativeController {
     }
 
     fn extract_selected_archive(&mut self, ui: &MainWindow) {
+        if self.active_pane == ActivePane::Secondary {
+            if let Some((archive_path, prefix)) = parse_archive_virtual_path(&self.secondary_path) {
+                let selected = self.selected_archive_items();
+                let selected = if selected.is_empty() && !prefix.is_empty() {
+                    vec![prefix]
+                } else {
+                    selected
+                };
+                let archive_name = Path::new(&archive_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| archive_path.clone());
+                let return_path = parent_dir_path(&archive_path).unwrap_or_else(|| {
+                    self.secondary_history
+                        .get(self.secondary_history_pos.saturating_sub(1))
+                        .cloned()
+                        .unwrap_or_else(|| self.secondary_path.clone())
+                });
+                let candidate =
+                    PathBuf::from(&return_path).join(archive_tools::archive_extract_stem(&archive_name));
+                clear_zero_byte_extract_stub(&candidate);
+                let dest = keep_both_destination(&candidate)
+                    .to_string_lossy()
+                    .to_string();
+                let job = ArchiveExtractJob {
+                    source: archive_path,
+                    dest,
+                    selected,
+                };
+                if archive_has_encrypted_entries(&job.source) {
+                    self.pending_prompt = Some(PendingPrompt::ArchivePassword {
+                        jobs: vec![job],
+                        conflict: "keep".to_string(),
+                    });
+                    ui.set_prompt_title(ss("Archive password"));
+                    ui.set_prompt_value(ss(""));
+                    ui.set_prompt_visible(true);
+                } else {
+                    self.start_bulk_archive_extract_async(ui, vec![job], None, "keep".to_string());
+                }
+                return;
+            }
+        }
         if let Some(archive) = self.active_archive.clone() {
             let selected = self.selected_archive_items();
             let selected = if selected.is_empty() && !archive.prefix.is_empty() {
@@ -27911,13 +28118,12 @@ impl NativeController {
             } else {
                 selected
             };
-            let candidate = PathBuf::from(&archive.return_path).join(
-                Path::new(&archive.archive_path)
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            );
+            let archive_name = Path::new(&archive.archive_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| archive.archive_path.clone());
+            let candidate = PathBuf::from(&archive.return_path)
+                .join(archive_tools::archive_extract_stem(&archive_name));
             clear_zero_byte_extract_stub(&candidate);
             let dest = keep_both_destination(&candidate)
                 .to_string_lossy()
@@ -29522,7 +29728,19 @@ impl NativeController {
             },
             "open-with" => {
                 ui.set_tool_overlay_visible(false);
-                if let Some(path) = id.strip_prefix("choose:") {
+                if let Some(rest) = id.strip_prefix("handler\u{1}") {
+                    let mut parts = rest.splitn(2, '\u{1}');
+                    let exe = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let result = if exe.is_empty() {
+                        open_file(path.to_string())
+                    } else {
+                        file_handlers::open_with_executable(path, exe)
+                    };
+                    if let Err(e) = result {
+                        self.show_toast_kind(ui, e, "error");
+                    }
+                } else if let Some(path) = id.strip_prefix("choose:") {
                     if let Err(e) = open_with_dialog(path, Some(ui)) {
                         self.show_toast_kind(ui, e, "error");
                     }
@@ -30128,7 +30346,9 @@ impl NativeController {
             }
             "copy" => to
                 .as_deref()
-                .map(native_delete_path)
+                .map(|dest| {
+                    recycle_paths_resilient(&self.app_state, &[dest.to_string()]).map(|_| ())
+                })
                 .unwrap_or_else(|| Err("Missing copied path".to_string())),
             "delete" => undo_delete_from_trash(op.trash_id.as_deref(), Some(from.as_str())),
             _ => Err(format!("Cannot undo '{kind}'")),
@@ -30917,7 +31137,7 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
     let c = controller.clone();
     ui.on_go_back(move || {
         if let Some(ui) = weak.upgrade() {
-            c.borrow_mut().go_back(&ui);
+            c.borrow_mut().go_back_active(&ui);
         }
     });
 
@@ -30925,7 +31145,7 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
     let c = controller.clone();
     ui.on_go_forward(move || {
         if let Some(ui) = weak.upgrade() {
-            c.borrow_mut().go_forward(&ui);
+            c.borrow_mut().go_forward_active(&ui);
         }
     });
 
@@ -30933,7 +31153,7 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
     let c = controller.clone();
     ui.on_go_up(move || {
         if let Some(ui) = weak.upgrade() {
-            c.borrow_mut().go_up(&ui);
+            c.borrow_mut().go_up_active(&ui);
         }
     });
 
@@ -33058,29 +33278,47 @@ fn wire_native_callbacks(ui: &MainWindow, controller: Rc<RefCell<NativeControlle
                                     let partial = result.partial;
                                     ctrl.search_results = result.entries;
                                     ctrl.search_snippets = result.snippets;
-                                    ctrl.visible_files = ctrl.search_results.iter()
-                                        .filter(|entry| ctrl.show_hidden || !NativeController::is_hidden_entry(entry))
+                                    let filtered: Vec<FileEntry> = ctrl
+                                        .search_results
+                                        .iter()
+                                        .filter(|entry| {
+                                            ctrl.show_hidden
+                                                || !NativeController::is_hidden_entry(entry)
+                                        })
                                         .cloned()
                                         .collect();
-                                    ctrl.apply_folder_filter();
-                                    let count = ctrl.visible_files.len();
-                                    // Worker already name-sorted. Re-sorting
-                                    // up to 25k rows on the UI thread hitch
-                                    // maximize + typing; only re-sort when the
-                                    // user picked a non-default column.
-                                    if ctrl.sort_by != "name" || ctrl.sort_dir == "desc" {
-                                        ctrl.apply_sort();
-                                    }
-                                    // Partial search paints: skip shell-icon /
-                                    // thumb enrich so progressive results stay
-                                    // smooth. Final result does a full enrich.
-                                    if partial {
-                                        ctrl.update_file_models_quick(&ui);
-                                        ctrl.sync_sidebar_models(&ui);
-                                        ctrl.sync_fantasy_empty_kind(&ui);
+                                    let count = if ctrl.search_secondary {
+                                        ctrl.secondary_visible_files = filtered;
+                                        ctrl.apply_secondary_filter();
+                                        if ctrl.secondary_sort_by != "name"
+                                            || ctrl.secondary_sort_dir == "desc"
+                                        {
+                                            ctrl.apply_secondary_sort();
+                                        }
+                                        ctrl.update_secondary_models(&ui);
+                                        ctrl.secondary_visible_files.len()
                                     } else {
-                                        ctrl.update_models(&ui);
-                                    }
+                                        ctrl.visible_files = filtered;
+                                        ctrl.apply_folder_filter();
+                                        // Worker already name-sorted. Re-sorting
+                                        // up to 25k rows on the UI thread hitch
+                                        // maximize + typing; only re-sort when the
+                                        // user picked a non-default column.
+                                        if ctrl.sort_by != "name" || ctrl.sort_dir == "desc" {
+                                            ctrl.apply_sort();
+                                        }
+                                        // Partial search paints: skip shell-icon /
+                                        // thumb enrich so progressive results stay
+                                        // smooth. Final result does a full enrich.
+                                        if partial {
+                                            ctrl.update_file_models_quick(&ui);
+                                            ctrl.sync_sidebar_models(&ui);
+                                            ctrl.sync_fantasy_empty_kind(&ui);
+                                        } else {
+                                            ctrl.update_models(&ui);
+                                        }
+                                        ctrl.visible_files.len()
+                                    };
                                     ctrl.update_status(&ui);
                                     if count == 0 && !partial {
                                         ui.set_empty_state(ss(if parse_query(&result.query).content.is_some() {

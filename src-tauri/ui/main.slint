@@ -878,7 +878,7 @@ component NodeVisual {
         (root.extension == "ppt" || root.extension == "pptx" || root.extension == "odp" ? #e3a524 :
         (root.extension == "png" || root.extension == "jpg" || root.extension == "jpeg" || root.extension == "gif" || root.extension == "svg" || root.extension == "webp" || root.extension == "bmp" || root.extension == "ico" ? #a87ef8 :
         (root.extension == "rs" || root.extension == "js" || root.extension == "ts" || root.extension == "py" || root.extension == "c" || root.extension == "cpp" || root.extension == "h" || root.extension == "hpp" || root.extension == "go" || root.extension == "java" || root.extension == "kt" || root.extension == "cs" || root.extension == "rb" || root.extension == "lua" || root.extension == "zig" ? #2dd4bf :
-        (root.extension == "zip" || root.extension == "tar" || root.extension == "gz" || root.extension == "7z" || root.extension == "rar" || root.extension == "xz" ? #f59e0b :
+        (root.extension == "zip" || root.extension == "tar" || root.extension == "gz" || root.extension == "tgz" || root.extension == "7z" || root.extension == "rar" || root.extension == "xz" || root.extension == "bz2" || root.extension == "zst" || root.extension == "cab" || root.extension == "iso" || root.extension == "jar" ? #f59e0b :
         (root.extension == "mp3" || root.extension == "mp4" || root.extension == "wav" || root.extension == "flac" || root.extension == "ogg" || root.extension == "mkv" || root.extension == "avi" || root.extension == "mov" ? #f472b6 :
         (root.extension == "exe" || root.extension == "msi" || root.extension == "bat" || root.extension == "cmd" ? #fb923c :
         ThemePalette.accent))))))));
@@ -893,7 +893,9 @@ component NodeVisual {
 
     property <bool> archive_ext:
         root.extension == "zip" || root.extension == "7z" || root.extension == "rar"
-        || root.extension == "tar" || root.extension == "gz" || root.extension == "xz";
+        || root.extension == "tar" || root.extension == "gz" || root.extension == "tgz"
+        || root.extension == "xz" || root.extension == "bz2" || root.extension == "zst"
+        || root.extension == "cab" || root.extension == "iso" || root.extension == "jar";
     property <bool> themed_doc_ext:
         root.archive_ext
         || root.extension == "pdf"
@@ -1315,7 +1317,7 @@ component NodeVisual {
         Rectangle { x: parent.width / 2 + 2px; y: parent.height - 2px; width: 2px; height: 4px; background: #ffffff; }
     }
     // ZIP / 7Z / RAR / TAR / GZ: zipper teeth (archive)
-    if !root.is_dir && !root.show_system_icon && (root.extension == "zip" || root.extension == "7z" || root.extension == "rar" || root.extension == "tar" || root.extension == "gz" || root.extension == "xz"): Rectangle {
+    if !root.is_dir && !root.show_system_icon && (root.extension == "zip" || root.extension == "7z" || root.extension == "rar" || root.extension == "tar" || root.extension == "gz" || root.extension == "tgz" || root.extension == "xz" || root.extension == "bz2" || root.extension == "zst" || root.extension == "cab" || root.extension == "iso" || root.extension == "jar"): Rectangle {
         x: parent.width / 2 - 1px;
         y: parent.height / 2 - 10px;
         width: 2px; height: 16px;
@@ -7656,6 +7658,7 @@ export component MainWindow inherits Window {
             if root.context_is_archive && !root.in_recycle_bin: Rectangle { height: 1px; background: ThemePalette.border; }
             if root.context_is_archive && !root.in_recycle_bin: ChoiceMenuRow { width: parent.width; label: @tr("Archive Browser"); command_name: "archive-browser"; picked(c) => { root.context_visible = false; root.command(c); } }
             if root.context_is_archive && !root.in_recycle_bin: ChoiceMenuRow { width: parent.width; label: @tr("Extract Here"); command_name: "extract-here"; picked(c) => { root.context_visible = false; root.command(c); } }
+            if root.context_is_archive && !root.in_recycle_bin: ChoiceMenuRow { width: parent.width; label: @tr("Open in default app"); command_name: "open-default-app"; picked(c) => { root.context_visible = false; root.command(c); } }
             Rectangle { height: 1px; background: ThemePalette.border; }
             ChoiceMenuRow { visible: !root.is_simple; width: parent.width; label: @tr("Batch Rename"); command_name: "batch-rename"; picked(c) => { root.context_visible = false; root.command(c); } }
             ChoiceMenuRow { width: parent.width; label: @tr("Add Note"); command_name: "note"; picked(c) => { root.context_visible = false; root.command(c); } }

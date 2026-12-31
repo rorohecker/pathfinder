@@ -264,6 +264,11 @@ pub fn resolve(
             return Some((*command).to_string());
         }
     }
+    // README and common muscle memory use Ctrl+F; keep Ctrl+Shift+F as the
+    // documented default while still accepting the shorter chord.
+    if ctrl && !shift && !alt && key.eq_ignore_ascii_case("f") {
+        return Some("focus-search".to_string());
+    }
     None
 }
 
@@ -335,6 +340,14 @@ mod tests {
             resolve(false, true, false, "Delete", &map).as_deref(),
             Some("purge")
         );
+        assert_eq!(
+            resolve(true, false, false, "f", &map).as_deref(),
+            Some("focus-search")
+        );
+        assert_eq!(
+            resolve(true, true, false, "f", &map).as_deref(),
+            Some("focus-search")
+        );
     }
 
     #[test]
@@ -402,7 +415,10 @@ mod tests {
         map.insert("copy".into(), "Ctrl+E".into());
         assert_eq!(chord_conflict("cut", &copy, &map), None);
         let custom = Chord::parse("Ctrl+E").unwrap();
-        assert_eq!(chord_conflict("cut", &custom, &map).as_deref(), Some("copy"));
+        assert_eq!(
+            chord_conflict("cut", &custom, &map).as_deref(),
+            Some("copy")
+        );
         assert_eq!(chord_conflict("copy", &custom, &map), None);
     }
 

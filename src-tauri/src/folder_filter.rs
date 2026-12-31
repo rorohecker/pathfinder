@@ -93,7 +93,13 @@ impl FileFilter {
                         "mp4", "mov", "mkv", "avi", "webm", "wmv", "m4v", "mpeg", "mpg",
                     ])
             }
-            7 => !is_dir && has_ext(&["zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst"]),
+            7 => {
+                !is_dir
+                    && has_ext(&[
+                        "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "cab", "iso",
+                        "jar",
+                    ])
+            }
             8 => !is_dir && has_ext(&["exe", "msi", "msix", "appx", "bat", "cmd", "ps1"]),
             9 => !is_dir && has_ext(&["sys", "dll", "drv", "ocx"]),
             10 => !is_dir && extension.is_empty(),
