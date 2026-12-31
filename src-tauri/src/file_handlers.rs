@@ -246,7 +246,7 @@ fn enum_assoc_handlers(ext: &str) -> Vec<FileHandler> {
     use windows::Win32::UI::Shell::{
         ASSOC_FILTER_RECOMMENDED, IEnumAssocHandlers, SHAssocEnumHandlers,
     };
-    use windows::core::{Interface, PCWSTR};
+    use windows::core::PCWSTR;
 
     if ext.is_empty() {
         return Vec::new();
@@ -275,11 +275,11 @@ fn enum_assoc_handlers(ext: &str) -> Vec<FileHandler> {
         };
         let name = unsafe { handler.GetUIName() }
             .ok()
-            .map(|pw| pwstr_to_string(pw))
+            .map(pwstr_to_string)
             .unwrap_or_default();
         let executable = unsafe { handler.GetName() }
             .ok()
-            .map(|pw| pwstr_to_string(pw))
+            .map(pwstr_to_string)
             .unwrap_or_default();
         if name.is_empty() && executable.is_empty() {
             continue;
@@ -398,8 +398,10 @@ fn read_reg_sz(
         return None;
     }
     let wide: Vec<u16> = buf
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
         .take_while(|c| *c != 0)
         .collect();
     let text = String::from_utf16_lossy(&wide).trim().to_string();
